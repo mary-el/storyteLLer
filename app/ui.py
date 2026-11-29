@@ -136,6 +136,7 @@ def _load_save(save_meta: dict) -> None:
     st.session_state.messages = _messages_from_save(save_data)
     st.session_state.bootstrapped = True  # skip auto-bootstrap; story already loaded
     st.session_state.pop("failed_turn", None)
+    st.session_state.pop("save_warning", None)
     _drop_rewrite_state()
 
 
@@ -145,6 +146,7 @@ def _new_story() -> None:
     st.session_state.messages = []
     st.session_state.bootstrapped = False
     st.session_state.pop("failed_turn", None)
+    st.session_state.pop("save_warning", None)
     _drop_rewrite_state()
 
 
@@ -273,6 +275,7 @@ def _submit_turn(user_input: str) -> None:
         st.session_state.failed_turn = {"input": user_input, "error": result["text"]}
     else:
         st.session_state.pop("failed_turn", None)
+        st.session_state.save_warning = result.get("save_warning")
         text, thinking = _parse_response(result["text"])
         st.session_state.messages.extend(
             [
@@ -293,7 +296,7 @@ def _commit_rewrite() -> None:
         st.error("That message is no longer in the story.")
         return
     try:
-        asyncio.run(
+        st.session_state.save_warning = asyncio.run(
             st.session_state.storyteller.rewind_to_user_message(_USER_ID, _thread_id(), message_id)
         )
     except KeyError:
@@ -387,6 +390,8 @@ def chat_page() -> None:
     _render_sidebar(story)
 
     st.header("storyteLLer", divider="gray")
+    if warning := st.session_state.get("save_warning"):
+        st.warning(warning)
     _render_history()
     _render_composer()
 

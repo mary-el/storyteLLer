@@ -23,6 +23,8 @@ async def process_single_message(storyteller: Storyteller, user_message: str, us
         print_message(visible)
     if thinking:
         logger.info(f"Thinking: {thinking}\n")
+    if warning := result.get("save_warning"):
+        print(warning)
     return True
 
 

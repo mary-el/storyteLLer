@@ -184,6 +184,50 @@ def test_failed_narration_leaves_story_and_save_intact_until_retry(
     assert persistence.load_story(save_path)["story"] == state["story"]
 
 
+def test_save_warning_keeps_changes_in_memory_until_a_later_save(
+    client, storyteller, saved_story, monkeypatch
+):
+    resumed = client.post(f"/saves/{saved_story.story_id}/resume").json()
+    thread = f"/threads/{resumed['thread_id']}"
+    user_message_id = resumed["state"]["messages"][0]["id"]
+    path = storyteller.saves_dir / f"{saved_story.story_id}.json"
+    previous = path.read_bytes()
+
+    def disk_failure(*args, **kwargs):
+        raise OSError("disk unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(persistence, "save_story", disk_failure)
+        rewound = client.post(f"{thread}/rewind", json={"user_message_id": user_message_id})
+        assert rewound.status_code == 200
+        assert "in memory only" in rewound.json()["save_warning"]
+        assert rewound.json()["messages"] == []
+
+        edited = client.patch(f"{thread}/world", json={"world": {"name": "New Eldoria"}})
+        assert edited.status_code == 200
+        assert edited.json()["save_warning"] == rewound.json()["save_warning"]
+        assert edited.json()["story"]["world"]["name"] == "New Eldoria"
+
+        turn = client.post(f"{thread}/turns", json={"message": "look around"})
+        kind, reply = _parse_sse(turn.text)[-2]
+        assert kind == "message"
+        assert reply["text"] == "The fog lifts."
+        assert reply["save_warning"] == edited.json()["save_warning"]
+        assert path.read_bytes() == previous
+
+    turn = client.post(f"{thread}/turns", json={"message": "go ashore"})
+    assert "save_warning" not in _parse_sse(turn.text)[-2][1]
+    saved = persistence.load_story(path)
+    assert saved["story"]["world"]["name"] == "New Eldoria"
+    assert saved["turn"] == 2
+
+    monkeypatch.setattr(storyteller, "saves_dir", None)
+    edited = client.patch(f"{thread}/world", json={"world": {"name": "Memory only world"}})
+    assert edited.status_code == 200
+    assert "save_warning" not in edited.json()
+    assert persistence.load_story(path) == saved
+
+
 def test_concurrent_turn_409(app, client):
     thread_id = client.post("/threads").json()["thread_id"]
     lock = asyncio.Lock()

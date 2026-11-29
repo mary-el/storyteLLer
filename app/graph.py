@@ -90,13 +90,13 @@ class Storyteller:
             input_data = {"messages": [HumanMessage(content=query)], "user_id": user_id}
         return await self.graph.ainvoke(input_data, _thread_config(user_id, thread_id))
 
-    def _auto_save(self, values: dict, config: RunnableConfig) -> None:
-        """Persist current state to disk after each turn; silently skips if no story yet."""
+    def _auto_save(self, values: dict, config: RunnableConfig) -> str | None:
+        """Persist current state and return a warning if the save fails."""
         if not self.saves_dir:
-            return
+            return None
         story = values.get("story")
         if story is None or story.world is None:
-            return
+            return None
         messages = values.get("messages", [])
         phase = values.get("phase", "world")
         thread_id = config["configurable"]["thread_id"]
@@ -105,6 +105,8 @@ class Storyteller:
             logger.debug(f"Auto-saved to {path}")
         except Exception as e:
             logger.error(f"Auto-save failed: {e}")
+            return "Autosave failed. Your changes are in memory only."
+        return None
 
     @staticmethod
     def _reply_text(values: dict, interrupts) -> str:
@@ -145,12 +147,15 @@ class Storyteller:
             awaiting_feedback = bool(snap.interrupts)
             self.waiting_for_feedback = awaiting_feedback
             if not snap.values.get("_narration_failed"):
-                self._auto_save(snap.values, config)
-                yield {
+                save_warning = self._auto_save(snap.values, config)
+                event = {
                     "type": "message",
                     "text": self._reply_text(snap.values, snap.interrupts),
                     "awaiting_feedback": awaiting_feedback,
                 }
+                if save_warning:
+                    event["save_warning"] = save_warning
+                yield event
                 return
         except Exception as e:
             logger.error(f"tell() failed: {e}")
@@ -221,20 +226,22 @@ class Storyteller:
             f"Loaded save '{story.title}' (phase={phase}, turn={len(user_messages(messages))})"
         )
 
-    async def _update_and_save(self, config: RunnableConfig, update: dict) -> None:
+    async def _update_and_save(self, config: RunnableConfig, update: dict) -> str | None:
         # Apply edits as a finished turn so the next message starts from START.
         await self.graph.aupdate_state(config, update, as_node=FINALIZE_TURN)
         snap = await self.graph.aget_state(config)
-        self._auto_save(snap.values, config)
+        return self._auto_save(snap.values, config)
 
-    async def update_story(self, story: Story, user_id: str, thread_id: str | None = None) -> None:
-        """Replace the thread's story with a manually edited one and persist it."""
-        await self._update_and_save(_thread_config(user_id, thread_id), {"story": story})
+    async def update_story(
+        self, story: Story, user_id: str, thread_id: str | None = None
+    ) -> str | None:
+        """Apply a manual edit and return any save warning."""
+        return await self._update_and_save(_thread_config(user_id, thread_id), {"story": story})
 
     async def rewind_to_user_message(
         self, user_id: str, thread_id: str | None, user_message_id: str
-    ) -> None:
-        """Drop a user message and everything after it, then persist.
+    ) -> str | None:
+        """Drop a user message and everything after it, returning any save warning.
 
         Raises KeyError when the id is missing or is not a user message.
         """
@@ -260,4 +267,4 @@ class Storyteller:
         }
         if story is not None:
             update["story"] = rewound_story(story, cut_turn)
-        await self._update_and_save(config, update)
+        return await self._update_and_save(config, update)

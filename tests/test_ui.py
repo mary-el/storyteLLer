@@ -5,6 +5,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, message_to_dict
 from streamlit.testing.v1 import AppTest
 
+from app import persistence
 from app.config import load_app_config
 from app.graph import Storyteller
 from app.state.schemas import Character, CharacterObject, Story, StoryEvent, TurnSummary, World
@@ -232,3 +233,28 @@ def test_chat_retries_narration_without_showing_failed_turn_in_history(
     assert not at.exception
     assert not at.error
     assert _transcript(at) == [*prefix, ("user", "go south"), ("assistant", "You sail south.")]
+
+
+def test_chat_shows_save_warning_until_the_next_save(storyteller, tmp_path, monkeypatch):
+    async def narrate(llm, schema, messages):
+        return StoryResponse(response="You sail south.")
+
+    def disk_failure(*args, **kwargs):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr("app.graph.invoke_structured", narrate)
+    storyteller.saves_dir = tmp_path
+    messages = _load_transcript(storyteller)
+    at = _app(storyteller, messages, monkeypatch).run()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(persistence, "save_story", disk_failure)
+        at.chat_input[0].set_value("go south").run()
+
+    assert "in memory only" in at.warning[0].value
+    assert _transcript(at)[-2:] == [("user", "go south"), ("assistant", "You sail south.")]
+
+    at.chat_input[0].set_value("go ashore").run()
+    assert not at.warning
+    [path] = tmp_path.glob("*.json")
+    assert persistence.load_story(path)["turn"] == 4

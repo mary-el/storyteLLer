@@ -55,6 +55,10 @@ class ThreadState(BaseModel):
     messages: list[ChatMessage]
 
 
+class UpdatedThreadState(ThreadState):
+    save_warning: str | None = None
+
+
 class SaveInfo(BaseModel):
     story_id: str
     title: str
@@ -145,11 +149,13 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
     def thread_lock(thread_id: str) -> asyncio.Lock:
         return app.state.thread_locks.setdefault(thread_id, asyncio.Lock())
 
-    async def require_state(st: Storyteller, user_id: str, thread_id: str) -> dict:
+    async def require_state(
+        st: Storyteller, user_id: str, thread_id: str, *, save_warning: str | None = None
+    ) -> dict:
         state = await st.get_state(user_id, thread_id)
         if state is None:
             raise HTTPException(status_code=404, detail=f"Thread '{thread_id}' not found")
-        return state
+        return {**state, "save_warning": save_warning} if save_warning else state
 
     @asynccontextmanager
     async def editable_story(st: Storyteller, user_id: str, thread_id: str):
@@ -226,7 +232,11 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    @app.post("/threads/{thread_id}/rewind", response_model=ThreadState)
+    @app.post(
+        "/threads/{thread_id}/rewind",
+        response_model=UpdatedThreadState,
+        response_model_exclude_unset=True,
+    )
     async def rewind(
         thread_id: str,
         body: RewindRequest,
@@ -239,15 +249,21 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="A turn is already in progress")
         async with lock:
             try:
-                await st.rewind_to_user_message(x_user_id, thread_id, body.user_message_id)
+                warning = await st.rewind_to_user_message(
+                    x_user_id, thread_id, body.user_message_id
+                )
             except KeyError:
                 raise HTTPException(
                     status_code=404,
                     detail=f"Message '{body.user_message_id}' not found",
                 ) from None
-            return await require_state(st, x_user_id, thread_id)
+            return await require_state(st, x_user_id, thread_id, save_warning=warning)
 
-    @app.patch("/threads/{thread_id}/world", response_model=ThreadState)
+    @app.patch(
+        "/threads/{thread_id}/world",
+        response_model=UpdatedThreadState,
+        response_model_exclude_unset=True,
+    )
     async def update_world(
         thread_id: str,
         body: WorldUpdate,
@@ -258,10 +274,14 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
             updated = story.model_copy(
                 update={"world": body.world, "world_locked_fields": body.world_locked_fields}
             )
-            await st.update_story(updated, x_user_id, thread_id)
-            return await require_state(st, x_user_id, thread_id)
+            warning = await st.update_story(updated, x_user_id, thread_id)
+            return await require_state(st, x_user_id, thread_id, save_warning=warning)
 
-    @app.patch("/threads/{thread_id}/characters/{object_id}", response_model=ThreadState)
+    @app.patch(
+        "/threads/{thread_id}/characters/{object_id}",
+        response_model=UpdatedThreadState,
+        response_model_exclude_unset=True,
+    )
     async def update_character(
         thread_id: str,
         object_id: str,
@@ -276,10 +296,15 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
                 raise HTTPException(
                     status_code=404, detail=f"Character '{object_id}' not found"
                 ) from None
-            await st.update_story(updated, x_user_id, thread_id)
-            return await require_state(st, x_user_id, thread_id)
+            warning = await st.update_story(updated, x_user_id, thread_id)
+            return await require_state(st, x_user_id, thread_id, save_warning=warning)
 
-    @app.post("/threads/{thread_id}/characters", response_model=ThreadState, status_code=201)
+    @app.post(
+        "/threads/{thread_id}/characters",
+        response_model=UpdatedThreadState,
+        response_model_exclude_unset=True,
+        status_code=201,
+    )
     async def create_character(
         thread_id: str,
         body: CharacterCreate,
@@ -288,10 +313,14 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
     ) -> dict:
         async with editable_story(st, x_user_id, thread_id) as story:
             updated = story.add_character(body.character, body.locked_fields)
-            await st.update_story(updated, x_user_id, thread_id)
-            return await require_state(st, x_user_id, thread_id)
+            warning = await st.update_story(updated, x_user_id, thread_id)
+            return await require_state(st, x_user_id, thread_id, save_warning=warning)
 
-    @app.delete("/threads/{thread_id}/characters/{object_id}", response_model=ThreadState)
+    @app.delete(
+        "/threads/{thread_id}/characters/{object_id}",
+        response_model=UpdatedThreadState,
+        response_model_exclude_unset=True,
+    )
     async def delete_character(
         thread_id: str,
         object_id: str,
@@ -305,8 +334,8 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
                 raise HTTPException(
                     status_code=404, detail=f"Character '{object_id}' not found"
                 ) from None
-            await st.update_story(updated, x_user_id, thread_id)
-            return await require_state(st, x_user_id, thread_id)
+            warning = await st.update_story(updated, x_user_id, thread_id)
+            return await require_state(st, x_user_id, thread_id, save_warning=warning)
 
     @app.get("/saves", response_model=list[SaveInfo])
     async def list_saves(st: StorytellerDep) -> list[dict]:

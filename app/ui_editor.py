@@ -23,12 +23,16 @@ def _snapshot():
     return asyncio.run(st.session_state.storyteller.graph.aget_state(_config()))
 
 
-def _save(story: Story) -> None:
-    asyncio.run(
+def _save(story: Story, success_message: str) -> None:
+    warning = asyncio.run(
         st.session_state.storyteller.update_story(
             story, st.session_state.user_id, st.session_state.thread_id
         )
     )
+    st.session_state.save_warning = warning
+    if warning is None:
+        st.toast(success_message)
+    st.rerun()
 
 
 def _model_fields(
@@ -67,10 +71,9 @@ def _render_world(story: Story, disabled: bool) -> None:
         values, locked = _model_fields(story.world, story.world_locked_fields, "world", disabled)
         if st.form_submit_button("Save world", disabled=disabled, type="primary"):
             _save(
-                story.model_copy(update={"world": World(**values), "world_locked_fields": locked})
+                story.model_copy(update={"world": World(**values), "world_locked_fields": locked}),
+                "World saved",
             )
-            st.toast("World saved")
-            st.rerun()
 
 
 _PENDING_DELETE = "pending_character_delete"
@@ -90,9 +93,7 @@ def _delete_character(story: Story, co: CharacterObject, disabled: bool) -> None
                 use_container_width=True,
             ):
                 st.session_state.pop(_PENDING_DELETE, None)
-                _save(story.remove_character(co.object_id))
-                st.toast(f"{co.character.name} deleted")
-                st.rerun()
+                _save(story.remove_character(co.object_id), f"{co.character.name} deleted")
         with cancel_col:
             if st.button(
                 "Cancel",
@@ -115,9 +116,7 @@ def _render_characters(story: Story, disabled: bool) -> None:
         st.subheader(f"Characters ({len(story.characters)})")
     with add_col:
         if st.button("Add character", disabled=disabled, use_container_width=True):
-            _save(story.add_character())
-            st.toast("Character added")
-            st.rerun()
+            _save(story.add_character(), "Character added")
 
     if not story.characters:
         st.caption("No characters yet.")
@@ -130,14 +129,17 @@ def _render_characters(story: Story, disabled: bool) -> None:
                     co.character, co.locked_fields, co.object_id, disabled
                 )
                 if st.form_submit_button("Save character", disabled=disabled, type="primary"):
-                    _save(story.update_character(co.object_id, Character(**values), locked))
-                    st.toast(f"{values['name']} saved")
-                    st.rerun()
+                    _save(
+                        story.update_character(co.object_id, Character(**values), locked),
+                        f"{values['name']} saved",
+                    )
             _delete_character(story, co, disabled)
 
 
 def render() -> None:
     st.header("World & Characters", divider="gray")
+    if warning := st.session_state.get("save_warning"):
+        st.warning(warning)
     snap = _snapshot()
     story = coerce_story((snap.values or {}).get("story"))
     if story is None or story.world is None:

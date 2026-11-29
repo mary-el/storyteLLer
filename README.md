@@ -100,6 +100,8 @@ A turn streams `node` events as graph steps finish, then one `message` event (`t
 
 After a narration error, send the same message again to retry. The failed submission is removed from the transcript. An approved world stays in the thread if the opening narration fails.
 
+If autosave fails, the turn's `message` event or the edit or rewind response includes a `save_warning`. The updated story is usable in memory and the next successful save writes the current state.
+
 Rewind uses the `id` from thread state. An unknown id, or an id that is not a user message, returns `404`. A rewind while a turn is running returns `409`. After rewind, send the edited text with the turns route.
 
 World and character patches replace the whole object (omitted fields use schema defaults) and write the save file. Creating a character appends one; an empty body uses schema defaults and a server-assigned id. Deleting a character removes that id and keeps the rest of the cast in order. These edits return `409` while a turn is running or the world wizard is waiting for feedback, `404` when the thread has no world yet (or the character id is unknown), and `422` when a locked field name is not on that model.
@@ -116,6 +118,8 @@ Threads live in memory and are lost on restart; saves on disk are not.
 Stories are **auto-saved** after each turn once a world exists, after a manual edit on **World & Characters**, and after a rewind. Files go to `saves/<story_id>.json` (configurable via `saves_dir` in config). Each file holds the full graph state: story aggregate (including field locks and per-turn summary snapshots), messages, phase, turn, and thread id.
 
 On load, checkpoint state is rebuilt from the saved `Story`.
+
+Autosave replaces the previous file after the new file is complete. If saving fails, the CLI and Streamlit report that changes are only in memory.
 
 ## Pipeline overview
 

@@ -3,6 +3,7 @@ import asyncio
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from app import persistence
 from app.config import load_app_config
 from app.graph import Storyteller
 from app.state.schemas import Character, CharacterObject, Story, World
@@ -66,6 +67,31 @@ def test_edit_and_lock_world_field(storyteller):
     assert story.world.name == "New Ithaca"
     assert story.world_locked_fields == ["name"]
     assert story.characters[0].character.name == "Odysseus"
+
+
+def test_world_save_failure_reports_the_in_memory_edit(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    story = _story()
+    _load(storyteller, story)
+    at = _app(storyteller).run()
+
+    def disk_failure(*args, **kwargs):
+        raise OSError("disk unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(persistence, "save_story", disk_failure)
+        at.text_input[0].set_value("New Ithaca")
+        at.button[0].click().run()
+
+    assert not at.exception
+    assert "in memory only" in at.warning[0].value
+    assert not at.get("toast")
+    assert _current(storyteller).world.name == "New Ithaca"
+
+    at.button[0].click().run()
+    assert not at.warning
+    path = tmp_path / f"{story.story_id}.json"
+    assert persistence.load_story(path)["story"]["world"]["name"] == "New Ithaca"
 
 
 def test_edit_character(storyteller):

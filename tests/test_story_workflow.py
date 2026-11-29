@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
@@ -9,7 +10,7 @@ from app.agents.character_agent import CharacterAgent
 from app.agents.world_gen import WorldGenerator
 from app.config import load_app_config
 from app.graph import Storyteller
-from app.main import interactive_conversation
+from app.main import interactive_conversation, process_single_message
 from app.state.schemas import Character, Story, World
 from app.utils import STRUCTURED_OUTPUT_ERROR, EventResponse, StoryResponse
 
@@ -198,6 +199,20 @@ def test_cli_done_approves_a_waiting_draft_and_exits_story(monkeypatch, capsys, 
     assert output.count("You step ashore.") == 1
     assert (STRUCTURED_OUTPUT_ERROR in output) == opening_fails
     assert list(inputs) == []
+
+
+def test_cli_prints_reply_and_save_warning(capsys):
+    storyteller = AsyncMock(spec=Storyteller)
+    storyteller.tell_result.return_value = {
+        "type": "message",
+        "text": "You step ashore.",
+        "save_warning": "Autosave failed. Your changes are in memory only.",
+    }
+
+    assert asyncio.run(process_single_message(storyteller, "go ashore", "player"))
+    output = capsys.readouterr().out
+    assert "You step ashore." in output
+    assert "Your changes are in memory only." in output
 
 
 def test_character_and_archive_branches_finalize_once(monkeypatch, tmp_path):
