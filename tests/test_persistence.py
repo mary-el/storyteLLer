@@ -1,3 +1,6 @@
+from pathlib import Path
+
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from app.persistence import list_saves, load_story, reconstruct_messages, save_story
@@ -58,6 +61,38 @@ class TestSaveLoadRoundTrip:
         target = tmp_path / "nested" / "saves"
         path = save_story(_make_story(), [], phase="story", thread_id="t", saves_dir=target)
         assert path.exists()
+
+    @pytest.mark.parametrize("failure", ["write", "replace"])
+    def test_failed_save_preserves_last_version_and_can_retry(self, tmp_path, monkeypatch, failure):
+        story = _make_story()
+        path = save_story(story, [], phase="story", thread_id="t", saves_dir=tmp_path)
+        original = path.read_bytes()
+        updated = story.model_copy(update={"title": "New title"})
+
+        def fail_write(payload, file, **kwargs):
+            file.write('{"partial":')
+            raise OSError("simulated write failure")
+
+        def fail_replace(source, destination):
+            assert source.parent == destination.parent
+            assert load_story(source)["title"] == "New title"
+            raise OSError("simulated replace failure")
+
+        with monkeypatch.context() as patch:
+            if failure == "write":
+                patch.setattr("app.persistence.json.dump", fail_write)
+            else:
+                patch.setattr(Path, "replace", fail_replace)
+            with pytest.raises(OSError, match=f"simulated {failure} failure"):
+                save_story(updated, [], phase="story", thread_id="t", saves_dir=tmp_path)
+
+        assert path.read_bytes() == original
+        assert load_story(path)["title"] == story.title
+        assert list(tmp_path.iterdir()) == [path]
+
+        assert save_story(updated, [], phase="story", thread_id="t", saves_dir=tmp_path) == path
+        assert load_story(path)["title"] == "New title"
+        assert list(tmp_path.iterdir()) == [path]
 
 
 class TestListSaves:
