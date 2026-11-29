@@ -1,0 +1,495 @@
+import asyncio
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage, HumanMessage
+
+from app import persistence
+from app.api import create_app
+from app.config import load_app_config
+from app.graph import Storyteller
+from app.state.schemas import Character, CharacterObject, Story, StoryEvent, TurnSummary, World
+from app.utils import StoryResponse
+
+
+@pytest.fixture
+def storyteller(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    async def fake_invoke_structured(llm, schema, messages, *args, **kwargs):
+        return StoryResponse(response="The fog lifts.", character_commands=[], add_event=False)
+
+    monkeypatch.setattr("app.graph.invoke_structured", fake_invoke_structured)
+    config = load_app_config().model_copy(update={"saves_dir": str(tmp_path)})
+    return Storyteller(config=config)
+
+
+@pytest.fixture
+def app(storyteller):
+    return create_app(storyteller)
+
+
+@pytest.fixture
+def client(app):
+    return TestClient(app)
+
+
+@pytest.fixture
+def saved_story(storyteller):
+    story = Story(title="Alpha", world=World(name="Eldoria"))
+    messages = [HumanMessage(content="hi"), AIMessage(content="Welcome to Eldoria.")]
+    persistence.save_story(story, messages, "story", "old-thread", storyteller.saves_dir)
+    return story
+
+
+def _parse_sse(text: str) -> list[tuple[str, dict]]:
+    events = []
+    for block in text.strip().split("\n\n"):
+        lines = dict(line.split(": ", 1) for line in block.splitlines())
+        events.append((lines["event"], json.loads(lines["data"])))
+    return events
+
+
+def test_health(client):
+    assert client.get("/health").json() == {"status": "ok"}
+
+
+def test_root_redirects_to_docs(client):
+    resp = client.get("/", follow_redirects=False)
+    assert resp.status_code == 307
+    assert resp.headers["location"] == "/docs"
+
+
+def test_create_thread_returns_greeting(client, storyteller):
+    resp = client.post("/threads")
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["greeting"] == storyteller.config.greeting.strip()
+
+    state = client.get(f"/threads/{body['thread_id']}/state").json()
+    assert state["phase"] == "world"
+    [message] = state["messages"]
+    assert message["role"] == "assistant"
+    assert message["content"] == body["greeting"]
+    assert message["id"]
+
+
+def test_user_id_header(client, storyteller, monkeypatch):
+    seen = []
+    original_init = storyteller.init
+
+    async def spy_init(user_id, thread_id=None):
+        seen.append(user_id)
+        return await original_init(user_id, thread_id)
+
+    monkeypatch.setattr(storyteller, "init", spy_init)
+    client.post("/threads", headers={"X-User-Id": "alice"})
+    client.post("/threads")
+    assert seen == ["alice", "1"]
+
+
+def test_unknown_thread_404(client):
+    assert client.get("/threads/nope/state").status_code == 404
+    assert client.post("/threads/nope/turns", json={"message": "hi"}).status_code == 404
+    assert client.post("/threads/nope/rewind", json={"user_message_id": "msg-1"}).status_code == 404
+
+
+def test_empty_message_rejected(client):
+    thread_id = client.post("/threads").json()["thread_id"]
+    assert client.post(f"/threads/{thread_id}/turns", json={"message": ""}).status_code == 422
+
+
+def test_list_saves_hides_path(client, saved_story):
+    saves = client.get("/saves").json()
+    assert len(saves) == 1
+    assert saves[0]["story_id"] == saved_story.story_id
+    assert saves[0]["title"] == "Alpha"
+    assert "path" not in saves[0]
+
+
+def test_resume_unknown_save_404(client):
+    assert client.post("/saves/missing/resume").status_code == 404
+
+
+def test_resume_then_streamed_turn(client, saved_story):
+    resumed = client.post(f"/saves/{saved_story.story_id}/resume").json()
+    thread_id = resumed["thread_id"]
+    assert thread_id != "old-thread"
+    assert resumed["state"]["phase"] == "story"
+    assert resumed["state"]["turn"] == 1
+    assert resumed["state"]["story"]["world"]["name"] == "Eldoria"
+
+    resp = client.post(f"/threads/{thread_id}/turns", json={"message": "look around"})
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    events = _parse_sse(resp.text)
+    assert [name for name, _ in events] == ["node", "node", "message", "done"]
+    assert [data["node"] for name, data in events if name == "node"] == ["story", "finalize_turn"]
+    assert events[2][1]["text"] == "The fog lifts."
+
+    state = client.get(f"/threads/{thread_id}/state").json()
+    assert state["turn"] == 2
+    last = state["messages"][-1]
+    assert last["role"] == "assistant"
+    assert last["content"] == "The fog lifts."
+    assert last["id"]
+
+    saves = client.get("/saves").json()
+    assert saves[0]["turn"] == 2
+
+
+def test_concurrent_turn_409(app, client):
+    thread_id = client.post("/threads").json()["thread_id"]
+    lock = asyncio.Lock()
+    asyncio.run(lock.acquire())
+    app.state.thread_locks[thread_id] = lock
+    resp = client.post(f"/threads/{thread_id}/turns", json={"message": "hi"})
+    assert resp.status_code == 409
+
+
+def test_rewind_drops_later_messages_and_keeps_world(client, storyteller):
+    story = Story(
+        title="Fog",
+        summary="The fog lifts.",
+        world=World(name="Ithaca"),
+        characters=[CharacterObject(object_id="hero", character=Character(name="Odysseus"))],
+        events=[
+            StoryEvent(turn=1, event="Set sail."),
+            StoryEvent(turn=2, event="Fog rolled in."),
+        ],
+        turn_summaries=[
+            TurnSummary(turn=1, summary="A voyage", title="Voyage", user_message_id="msg-1"),
+            TurnSummary(turn=2, summary="The fog lifts.", title="Fog", user_message_id="msg-2"),
+        ],
+    )
+    messages = [
+        HumanMessage(content="look", id="msg-1"),
+        AIMessage(content="You look.", id="ai-1"),
+        HumanMessage(content="go north", id="msg-2"),
+        AIMessage(content="The fog lifts.", id="ai-2"),
+    ]
+    persistence.save_story(story, messages, "story", "old-thread", storyteller.saves_dir)
+    thread_id = _resume(client, story.story_id)
+
+    missing = client.post(f"/threads/{thread_id}/rewind", json={"user_message_id": "missing"})
+    assert missing.status_code == 404
+    assistant = client.post(f"/threads/{thread_id}/rewind", json={"user_message_id": "ai-2"})
+    assert assistant.status_code == 404
+
+    resp = client.post(f"/threads/{thread_id}/rewind", json={"user_message_id": "msg-2"})
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("application/json")
+    state = resp.json()
+    assert state["turn"] == 1
+    assert state["messages"] == [
+        {"role": "user", "content": "look", "id": "msg-1"},
+        {"role": "assistant", "content": "You look.", "id": "ai-1"},
+    ]
+    assert state["story"]["summary"] == "A voyage"
+    assert state["story"]["events"] == [StoryEvent(turn=1, event="Set sail.").model_dump()]
+    assert state["story"]["world"]["name"] == "Ithaca"
+    assert state["story"]["characters"][0]["character"]["name"] == "Odysseus"
+    assert state["story"]["turn_summaries"] == [
+        {"turn": 1, "summary": "A voyage", "title": "Voyage", "user_message_id": "msg-1"}
+    ]
+
+
+def test_rewind_409_when_turn_in_progress(app, client):
+    thread_id = client.post("/threads").json()["thread_id"]
+    lock = asyncio.Lock()
+    asyncio.run(lock.acquire())
+    app.state.thread_locks[thread_id] = lock
+    resp = client.post(f"/threads/{thread_id}/rewind", json={"user_message_id": "msg-1"})
+    assert resp.status_code == 409
+
+
+def test_lock_released_after_turn(app, client, saved_story):
+    thread_id = client.post(f"/saves/{saved_story.story_id}/resume").json()["thread_id"]
+    client.post(f"/threads/{thread_id}/turns", json={"message": "one"})
+    assert not app.state.thread_locks[thread_id].locked()
+    resp = client.post(f"/threads/{thread_id}/turns", json={"message": "two"})
+    assert resp.status_code == 200
+
+
+@pytest.fixture
+def saved_cast(storyteller):
+    story = Story(
+        title="Alpha",
+        world=World(name="Eldoria", description="Old shores"),
+        summary="A voyage",
+        events=[StoryEvent(turn=1, event="Left Troy")],
+        characters=[
+            CharacterObject(object_id="hero", character=Character(name="Odysseus")),
+            CharacterObject(object_id="witch", character=Character(name="Circe")),
+        ],
+    )
+    messages = [HumanMessage(content="hi"), AIMessage(content="Welcome to Eldoria.")]
+    persistence.save_story(story, messages, "story", "old-thread", storyteller.saves_dir)
+    return story
+
+
+def _resume(client, story_id: str) -> str:
+    return client.post(f"/saves/{story_id}/resume").json()["thread_id"]
+
+
+def test_patch_world_replaces_world_and_saves(client, storyteller, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    resp = client.patch(
+        f"/threads/{thread_id}/world",
+        json={"world": {"name": "New Eldoria"}, "world_locked_fields": ["name"]},
+    )
+    assert resp.status_code == 200
+    story = resp.json()["story"]
+    assert story["world"]["name"] == "New Eldoria"
+    assert story["world"]["description"] == "Unknown"
+    assert story["world_locked_fields"] == ["name"]
+    assert story["summary"] == "A voyage"
+    assert story["events"] == [StoryEvent(turn=1, event="Left Troy").model_dump()]
+    assert [c["character"]["name"] for c in story["characters"]] == ["Odysseus", "Circe"]
+
+    saved = persistence.load_story(storyteller.saves_dir / f"{saved_cast.story_id}.json")
+    assert saved["story"]["world"]["name"] == "New Eldoria"
+    assert saved["story"]["world_locked_fields"] == ["name"]
+
+
+def test_patch_character_replaces_one_character(client, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    resp = client.patch(
+        f"/threads/{thread_id}/characters/hero",
+        json={"character": {"name": "Ulysses"}, "locked_fields": ["name"]},
+    )
+    assert resp.status_code == 200
+    story = resp.json()["story"]
+    hero, witch = story["characters"]
+    assert hero["object_id"] == "hero"
+    assert hero["character"]["name"] == "Ulysses"
+    assert hero["character"]["appearance"] == "Unknown"
+    assert hero["locked_fields"] == ["name"]
+    assert witch["character"]["name"] == "Circe"
+    assert story["world"]["name"] == "Eldoria"
+    assert story["world"]["description"] == "Old shores"
+
+
+def test_patch_unknown_thread_404(client):
+    world = {"world": {"name": "Nowhere"}}
+    character = {"character": {"name": "Nobody"}}
+    assert client.patch("/threads/nope/world", json=world).status_code == 404
+    assert client.patch("/threads/nope/characters/hero", json=character).status_code == 404
+
+
+def test_patch_without_world_404(client):
+    thread_id = client.post("/threads").json()["thread_id"]
+    assert (
+        client.patch(f"/threads/{thread_id}/world", json={"world": {"name": "X"}}).status_code
+        == 404
+    )
+    assert (
+        client.patch(
+            f"/threads/{thread_id}/characters/hero", json={"character": {"name": "X"}}
+        ).status_code
+        == 404
+    )
+
+
+def test_patch_unknown_character_404(client, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    resp = client.patch(
+        f"/threads/{thread_id}/characters/missing",
+        json={"character": {"name": "Nobody"}},
+    )
+    assert resp.status_code == 404
+
+
+def test_patch_409_when_turn_in_progress(app, client, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    lock = asyncio.Lock()
+    asyncio.run(lock.acquire())
+    app.state.thread_locks[thread_id] = lock
+    resp = client.patch(
+        f"/threads/{thread_id}/world",
+        json={"world": {"name": "Blocked"}},
+    )
+    assert resp.status_code == 409
+    assert client.get(f"/threads/{thread_id}/state").json()["story"]["world"]["name"] == "Eldoria"
+
+
+def test_patch_409_when_awaiting_feedback(app, client, saved_cast, monkeypatch):
+    thread_id = _resume(client, saved_cast.story_id)
+    original = app.state.storyteller.get_state
+
+    async def paused(user_id, thread_id=None):
+        state = await original(user_id, thread_id)
+        if state is not None:
+            state = {**state, "awaiting_feedback": True}
+        return state
+
+    monkeypatch.setattr(app.state.storyteller, "get_state", paused)
+    resp = client.patch(
+        f"/threads/{thread_id}/characters/hero",
+        json={"character": {"name": "Ulysses"}},
+    )
+    assert resp.status_code == 409
+
+
+def test_patch_empty_body_422(client, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    assert client.patch(f"/threads/{thread_id}/world", json={}).status_code == 422
+    assert client.patch(f"/threads/{thread_id}/characters/hero", json={}).status_code == 422
+
+
+def test_patch_unknown_lock_field_422(client, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    world = client.patch(
+        f"/threads/{thread_id}/world",
+        json={"world": {"name": "Eldoria"}, "world_locked_fields": ["not_a_field"]},
+    )
+    character = client.patch(
+        f"/threads/{thread_id}/characters/hero",
+        json={"character": {"name": "Odysseus"}, "locked_fields": ["not_a_field"]},
+    )
+    assert world.status_code == 422
+    assert character.status_code == 422
+    assert client.get(f"/threads/{thread_id}/state").json()["story"]["world"]["name"] == "Eldoria"
+
+
+def test_patch_releases_lock(app, client, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    resp = client.patch(
+        f"/threads/{thread_id}/world",
+        json={"world": {"name": "New Eldoria"}},
+    )
+    assert resp.status_code == 200
+    assert not app.state.thread_locks[thread_id].locked()
+
+
+def test_post_character_appends_and_saves(client, storyteller, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    resp = client.post(
+        f"/threads/{thread_id}/characters",
+        json={"character": {"name": "Penelope"}, "locked_fields": ["name"]},
+    )
+    assert resp.status_code == 201
+    story = resp.json()["story"]
+    hero, witch, added = story["characters"]
+    assert hero["character"]["name"] == "Odysseus"
+    assert witch["character"]["name"] == "Circe"
+    assert added["object_id"] not in {"hero", "witch"}
+    assert added["character"]["name"] == "Penelope"
+    assert added["character"]["appearance"] == "Unknown"
+    assert added["locked_fields"] == ["name"]
+    assert story["world"]["name"] == "Eldoria"
+    assert story["summary"] == "A voyage"
+    assert story["events"] == [StoryEvent(turn=1, event="Left Troy").model_dump()]
+
+    saved = persistence.load_story(storyteller.saves_dir / f"{saved_cast.story_id}.json")
+    assert [c["character"]["name"] for c in saved["story"]["characters"]] == [
+        "Odysseus",
+        "Circe",
+        "Penelope",
+    ]
+
+
+def test_post_character_empty_body_uses_defaults(client, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    resp = client.post(f"/threads/{thread_id}/characters", json={})
+    assert resp.status_code == 201
+    added = resp.json()["story"]["characters"][-1]
+    assert added["object_id"] not in {"hero", "witch"}
+    assert added["character"]["name"] == "Unknown"
+    assert added["character"]["inventory"] == "Empty"
+    assert added["locked_fields"] == []
+
+
+def test_delete_character_removes_one_and_saves(client, storyteller, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    resp = client.delete(f"/threads/{thread_id}/characters/hero")
+    assert resp.status_code == 200
+    story = resp.json()["story"]
+    assert [c["object_id"] for c in story["characters"]] == ["witch"]
+    assert story["world"]["name"] == "Eldoria"
+    assert story["summary"] == "A voyage"
+    assert story["events"] == [StoryEvent(turn=1, event="Left Troy").model_dump()]
+
+    saved = persistence.load_story(storyteller.saves_dir / f"{saved_cast.story_id}.json")
+    assert [c["object_id"] for c in saved["story"]["characters"]] == ["witch"]
+
+
+def test_character_write_unknown_thread_404(client):
+    assert client.post("/threads/nope/characters", json={}).status_code == 404
+    assert client.delete("/threads/nope/characters/hero").status_code == 404
+
+
+def test_character_write_without_world_404(client):
+    thread_id = client.post("/threads").json()["thread_id"]
+    assert client.post(f"/threads/{thread_id}/characters", json={}).status_code == 404
+    assert client.delete(f"/threads/{thread_id}/characters/hero").status_code == 404
+
+
+def test_delete_unknown_character_404(client, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    resp = client.delete(f"/threads/{thread_id}/characters/missing")
+    assert resp.status_code == 404
+    names = [
+        c["character"]["name"]
+        for c in client.get(f"/threads/{thread_id}/state").json()["story"]["characters"]
+    ]
+    assert names == ["Odysseus", "Circe"]
+
+
+def test_character_write_409_when_turn_in_progress(app, client, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    lock = asyncio.Lock()
+    asyncio.run(lock.acquire())
+    app.state.thread_locks[thread_id] = lock
+    assert (
+        client.post(
+            f"/threads/{thread_id}/characters", json={"character": {"name": "Penelope"}}
+        ).status_code
+        == 409
+    )
+    assert client.delete(f"/threads/{thread_id}/characters/hero").status_code == 409
+    names = [
+        c["character"]["name"]
+        for c in client.get(f"/threads/{thread_id}/state").json()["story"]["characters"]
+    ]
+    assert names == ["Odysseus", "Circe"]
+
+
+def test_character_write_409_when_awaiting_feedback(app, client, saved_cast, monkeypatch):
+    thread_id = _resume(client, saved_cast.story_id)
+    original = app.state.storyteller.get_state
+
+    async def paused(user_id, thread_id=None):
+        state = await original(user_id, thread_id)
+        if state is not None:
+            state = {**state, "awaiting_feedback": True}
+        return state
+
+    monkeypatch.setattr(app.state.storyteller, "get_state", paused)
+    assert client.post(f"/threads/{thread_id}/characters", json={}).status_code == 409
+    assert client.delete(f"/threads/{thread_id}/characters/hero").status_code == 409
+
+
+def test_post_character_unknown_lock_field_422(client, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    resp = client.post(
+        f"/threads/{thread_id}/characters",
+        json={"character": {"name": "Penelope"}, "locked_fields": ["not_a_field"]},
+    )
+    assert resp.status_code == 422
+    names = [
+        c["character"]["name"]
+        for c in client.get(f"/threads/{thread_id}/state").json()["story"]["characters"]
+    ]
+    assert names == ["Odysseus", "Circe"]
+
+
+def test_character_write_releases_lock(app, client, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    created = client.post(f"/threads/{thread_id}/characters", json={})
+    assert created.status_code == 201
+    assert not app.state.thread_locks[thread_id].locked()
+    deleted = client.delete(f"/threads/{thread_id}/characters/hero")
+    assert deleted.status_code == 200
+    assert not app.state.thread_locks[thread_id].locked()
