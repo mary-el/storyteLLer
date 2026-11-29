@@ -8,6 +8,7 @@ from streamlit.testing.v1 import AppTest
 from app.config import load_app_config
 from app.graph import Storyteller
 from app.state.schemas import Character, CharacterObject, Story, StoryEvent, TurnSummary, World
+from app.utils import STRUCTURED_OUTPUT_ERROR, EventResponse, StoryResponse
 
 
 def _page():
@@ -84,14 +85,18 @@ def test_rewrite_fills_composer_and_confirm_truncates_before_reply(storyteller, 
     messages = _load_transcript(storyteller)
     seen: dict = {}
 
-    async def fake_tell(query, user_id, thread_id=None):
+    async def fake_tell_result(query, user_id, thread_id=None):
         import streamlit as st
 
         seen["query"] = query
         seen["messages"] = [(m["role"], m["content"]) for m in st.session_state.messages]
-        return json.dumps({"response": "A new reply."})
+        return {
+            "type": "message",
+            "text": json.dumps({"response": "A new reply."}),
+            "awaiting_feedback": False,
+        }
 
-    storyteller.tell = fake_tell
+    storyteller.tell_result = fake_tell_result
     at = _app(storyteller, messages, monkeypatch).run()
     assert not at.exception
 
@@ -166,8 +171,6 @@ def test_cancel_rewrite_restores_chat_input(storyteller, monkeypatch):
 
 
 def test_confirmed_rewrite_keeps_earlier_events_with_real_graph(storyteller, monkeypatch):
-    from app.utils import EventResponse, StoryResponse
-
     async def narrator(llm, schema, messages, *args, **kwargs):
         if schema is StoryResponse:
             return StoryResponse(response="You sail south.", character_commands=[], add_event=True)
@@ -191,3 +194,41 @@ def test_confirmed_rewrite_keeps_earlier_events_with_real_graph(storyteller, mon
         ("user", "go south"),
         ("assistant", "You sail south."),
     ]
+
+
+@pytest.mark.parametrize("rewriting", [False, True], ids=["chat", "rewrite"])
+def test_chat_retries_narration_without_showing_failed_turn_in_history(
+    storyteller, monkeypatch, rewriting
+):
+    outcomes = iter(
+        [RuntimeError("provider unavailable"), StoryResponse(response="You sail south.")]
+    )
+
+    async def narrate(llm, schema, messages):
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr("app.graph.invoke_structured", narrate)
+    messages = _load_transcript(storyteller)
+    at = _app(storyteller, messages, monkeypatch).run()
+    prefix = _transcript(at)
+    if rewriting:
+        prefix = prefix[:3]
+        next(button for button in at.button if button.key == "rewrite_msg-2").click().run()
+        at.text_area[0].set_value("go south")
+        next(button for button in at.button if button.key == "send_rewrite").click().run()
+        next(button for button in at.button if button.key == "confirm_rewrite").click().run()
+    else:
+        at.chat_input[0].set_value("go south").run()
+
+    assert not at.exception
+    assert [alert.value for alert in at.error] == [STRUCTURED_OUTPUT_ERROR]
+    assert _transcript(at) == prefix
+
+    next(button for button in at.button if button.key == "retry_turn").click().run()
+
+    assert not at.exception
+    assert not at.error
+    assert _transcript(at) == [*prefix, ("user", "go south"), ("assistant", "You sail south.")]

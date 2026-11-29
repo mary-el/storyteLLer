@@ -11,12 +11,14 @@ from app.config import load_app_config
 from app.graph import Storyteller
 from app.main import interactive_conversation
 from app.state.schemas import Character, Story, World
-from app.utils import EventResponse, StoryResponse
+from app.utils import STRUCTURED_OUTPUT_ERROR, EventResponse, StoryResponse
 
 
-def test_world_wizard_resumes_and_enters_story_play(monkeypatch):
+@pytest.mark.parametrize("opening_fails", [False, True], ids=["success", "retry"])
+def test_world_wizard_resumes_and_enters_story_play(monkeypatch, tmp_path, opening_fails):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     world_replies = iter(["<think>Drafting.</think>A misty island takes shape.", "done"])
+    fail_next = opening_fails
 
     async def describe_world(self, messages):
         return AIMessage(content=next(world_replies))
@@ -26,12 +28,16 @@ def test_world_wizard_resumes_and_enters_story_play(monkeypatch):
             return {"responses": [World(name="Misty Island")]}
 
     async def narrate(llm, schema, messages):
+        nonlocal fail_next
+        if fail_next:
+            fail_next = False
+            raise RuntimeError("provider unavailable")
         return StoryResponse(response="You step ashore.", character_commands=[], add_event=False)
 
     monkeypatch.setattr(ChatOpenAI, "ainvoke", describe_world)
     monkeypatch.setattr(WorldGenerator, "_create_extractor", lambda self: WorldExtractor())
     monkeypatch.setattr("app.graph.invoke_structured", narrate)
-    config = load_app_config().model_copy(update={"saves_dir": ""})
+    config = load_app_config().model_copy(update={"saves_dir": str(tmp_path)})
     storyteller = Storyteller(config=config)
 
     async def play():
@@ -43,6 +49,19 @@ def test_world_wizard_resumes_and_enters_story_play(monkeypatch):
             "awaiting_feedback": True,
         }
         assert (await storyteller.get_state("player"))["pending_prompt"] == draft[-1]["text"]
+
+        if opening_fails:
+            failure = [
+                event async for event in storyteller.tell_stream("That draft looks good.", "player")
+            ]
+            assert failure[-1] == {"type": "error", "text": STRUCTURED_OUTPUT_ERROR}
+            opened = await storyteller.get_state("player")
+            assert opened["phase"] == "story"
+            assert opened["awaiting_feedback"] is False
+            assert opened["story"]["world"]["name"] == "Misty Island"
+            assert opened["story"]["turn_summaries"] == []
+            assert opened["turn"] == 1
+            assert not list(tmp_path.glob("*.json"))
 
         assert await storyteller.tell("That draft looks good.", "player") == "You step ashore."
         return await storyteller.get_state("player")
@@ -138,9 +157,14 @@ def test_world_extraction_failure_can_be_retried(
     assert len(list(tmp_path.glob("*.json"))) == 1
 
 
-def test_cli_done_approves_a_waiting_draft_and_exits_story(monkeypatch, capsys):
+@pytest.mark.parametrize("opening_fails", [False, True], ids=["success", "retry"])
+def test_cli_done_approves_a_waiting_draft_and_exits_story(monkeypatch, capsys, opening_fails):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    inputs = iter(["A misty island", "dOnE", "done"])
+    submitted = ["A misty island", "dOnE", "done"]
+    if opening_fails:
+        submitted.append("done")
+    inputs = iter(submitted)
+    fail_next = opening_fails
 
     async def describe_world(self, messages):
         return AIMessage(content="A misty island takes shape.")
@@ -150,6 +174,10 @@ def test_cli_done_approves_a_waiting_draft_and_exits_story(monkeypatch, capsys):
             return {"responses": [World(name="Misty Island")]}
 
     async def narrate(llm, schema, messages):
+        nonlocal fail_next
+        if fail_next:
+            fail_next = False
+            raise RuntimeError("provider unavailable")
         return StoryResponse(response="You step ashore.")
 
     monkeypatch.setattr("builtins.input", lambda prompt: next(inputs, "exit"))
@@ -166,7 +194,9 @@ def test_cli_done_approves_a_waiting_draft_and_exits_story(monkeypatch, capsys):
     state = asyncio.run(play())
     assert state["phase"] == "story"
     assert state["turn"] == 2
-    assert capsys.readouterr().out.count("You step ashore.") == 1
+    output = capsys.readouterr().out
+    assert output.count("You step ashore.") == 1
+    assert (STRUCTURED_OUTPUT_ERROR in output) == opening_fails
     assert list(inputs) == []
 
 

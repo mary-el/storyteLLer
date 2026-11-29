@@ -10,7 +10,7 @@ from app.api import create_app
 from app.config import load_app_config
 from app.graph import Storyteller
 from app.state.schemas import Character, CharacterObject, Story, StoryEvent, TurnSummary, World
-from app.utils import StoryResponse
+from app.utils import STRUCTURED_OUTPUT_ERROR, StoryResponse
 
 
 @pytest.fixture
@@ -137,6 +137,51 @@ def test_resume_then_streamed_turn(client, saved_story):
 
     saves = client.get("/saves").json()
     assert saves[0]["turn"] == 2
+
+
+def test_failed_narration_leaves_story_and_save_intact_until_retry(
+    client, storyteller, saved_story, monkeypatch
+):
+    outcomes = iter(
+        [RuntimeError("provider unavailable"), StoryResponse(response="The fog lifts.")]
+    )
+
+    async def narrate(llm, schema, messages):
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr("app.graph.invoke_structured", narrate)
+    resumed = client.post(f"/saves/{saved_story.story_id}/resume").json()
+    thread_url = f"/threads/{resumed['thread_id']}"
+    save_path = storyteller.saves_dir / f"{saved_story.story_id}.json"
+    previous_save = save_path.read_bytes()
+    submission = {"message": "look around"}
+
+    failed = client.post(f"{thread_url}/turns", json=submission)
+    events = _parse_sse(failed.text)
+    assert failed.status_code == 200
+    assert events[-2:] == [
+        ("error", {"type": "error", "text": STRUCTURED_OUTPUT_ERROR}),
+        ("done", {}),
+    ]
+    assert all(data.get("node") != "finalize_turn" for _, data in events)
+    assert client.get(f"{thread_url}/state").json() == resumed["state"]
+    assert save_path.read_bytes() == previous_save
+
+    retried = client.post(f"{thread_url}/turns", json=submission)
+    assert _parse_sse(retried.text)[-2][0] == "message"
+    state = client.get(f"{thread_url}/state").json()
+    assert state["turn"] == resumed["state"]["turn"] + 1
+    assert [(row["role"], row["content"]) for row in state["messages"][-2:]] == [
+        ("user", "look around"),
+        ("assistant", "The fog lifts."),
+    ]
+    [summary] = state["story"]["turn_summaries"]
+    assert summary["turn"] == state["turn"]
+    assert summary["user_message_id"] == state["messages"][-2]["id"]
+    assert persistence.load_story(save_path)["story"] == state["story"]
 
 
 def test_concurrent_turn_409(app, client):

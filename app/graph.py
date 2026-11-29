@@ -142,24 +142,30 @@ class Storyteller:
                     if node != "__interrupt__":
                         yield {"type": "node", "node": node}
             snap = await self.graph.aget_state(config)
-            self._auto_save(snap.values, config)
             awaiting_feedback = bool(snap.interrupts)
             self.waiting_for_feedback = awaiting_feedback
-            yield {
-                "type": "message",
-                "text": self._reply_text(snap.values, snap.interrupts),
-                "awaiting_feedback": awaiting_feedback,
-            }
+            if not snap.values.get("_narration_failed"):
+                self._auto_save(snap.values, config)
+                yield {
+                    "type": "message",
+                    "text": self._reply_text(snap.values, snap.interrupts),
+                    "awaiting_feedback": awaiting_feedback,
+                }
+                return
         except Exception as e:
             logger.error(f"tell() failed: {e}")
-            yield {"type": "error", "text": STRUCTURED_OUTPUT_ERROR}
+        yield {"type": "error", "text": STRUCTURED_OUTPUT_ERROR}
 
-    async def tell(self, query: str, user_id: str, thread_id: str | None = None) -> str:
-        text = STRUCTURED_OUTPUT_ERROR
+    async def tell_result(self, query: str, user_id: str, thread_id: str | None = None) -> dict:
+        """Run a turn and return its terminal message or error event."""
+        result = {"type": "error", "text": STRUCTURED_OUTPUT_ERROR}
         async for event in self.tell_stream(query, user_id, thread_id):
             if event["type"] in ("message", "error"):
-                text = event["text"]
-        return text
+                result = event
+        return result
+
+    async def tell(self, query: str, user_id: str, thread_id: str | None = None) -> str:
+        return (await self.tell_result(query, user_id, thread_id))["text"]
 
     async def get_state(self, user_id: str, thread_id: str | None = None) -> dict | None:
         """Snapshot of a thread for display; None if the thread has never run."""

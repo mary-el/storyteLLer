@@ -53,6 +53,8 @@ python -m app.main --user-id user123
 
 Type `/load` to pick a saved world and resume. Type `exit` or `quit` to finish. When the world wizard asks for feedback, type `done` to approve the current draft or retry world creation. During the story, `done` exits.
 
+If narration fails, resend your last line, including `done` if you just approved the world.
+
 **Streamlit UI**
 
 ```bash
@@ -69,6 +71,7 @@ Chat actions:
 - **New Story** — start a fresh session on a new thread (old saves stay on disk).
 - **Load a world** — resume a saved story; chat history is restored from the save file.
 - **Rewrite** (✍) — copies that line into the composer. Sending asks you to confirm: this message and everything after it will be removed, including later events; the world and characters stay. Confirm rewinds to that line and narrates the edited text. Cancel restores the normal chat box.
+- **Retry** — resends the submitted text after a narration error.
 
 World creation starts automatically on first load (same bootstrap as the CLI). Saving an edit on **World & Characters** updates live graph state and the save file, so the next turn uses the change.
 
@@ -94,6 +97,8 @@ A FastAPI wrapper around `Storyteller.init` / `tell` / `load` / `update_story`. 
 | `POST` | `/saves/{story_id}/resume` | Load a save into a new thread |
 
 A turn streams `node` events as graph steps finish, then one `message` event (`text`, `awaiting_feedback`) or an `error`, then `done`. Sending a second turn to a thread while one is running returns `409`.
+
+After a narration error, send the same message again to retry. The failed submission is removed from the transcript. An approved world stays in the thread if the opening narration fails.
 
 Rewind uses the `id` from thread state. An unknown id, or an id that is not a user message, returns `404`. A rewind while a turn is running returns `409`. After rewind, send the edited text with the turns route.
 
@@ -145,6 +150,7 @@ flowchart TD
   greeting --> END
   story -->|character_commands| character_agent
   story -->|add_event| archive
+  story -->|narration failed| END
   character_agent --> finalize_turn
   archive --> finalize_turn
   finalize_turn --> END

@@ -3,7 +3,13 @@
 from collections.abc import Awaitable, Callable
 from typing import Literal, Protocol
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    RemoveMessage,
+    SystemMessage,
+)
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -12,14 +18,7 @@ from pydantic import BaseModel
 from app.config import AppConfig
 from app.history import user_messages
 from app.state.schemas import Story, StoryEvent, StorytellerState, TurnSummary
-from app.utils import (
-    STRUCTURED_OUTPUT_ERROR,
-    EventResponse,
-    StoryResponse,
-    logger,
-    message_text,
-    trim_history,
-)
+from app.utils import EventResponse, StoryResponse, logger, message_text, trim_history
 
 FINALIZE_TURN = "finalize_turn"
 
@@ -54,7 +53,7 @@ def build_story_graph(
     graph.add_conditional_edges("finalize_world", after_finalize_world, ["story", "generate_world"])
 
     graph.add_conditional_edges(
-        "story", route_from_story, ["archive", "character_agent", FINALIZE_TURN]
+        "story", route_from_story, ["archive", "character_agent", FINALIZE_TURN, END]
     )
     graph.add_edge("archive", FINALIZE_TURN)
     graph.add_edge("character_agent", FINALIZE_TURN)
@@ -82,6 +81,8 @@ def after_finalize_world(state: StorytellerState) -> Literal["story", "generate_
 
 
 def route_from_story(state: StorytellerState) -> list[str]:
+    if state.get("_narration_failed"):
+        return [END]
     commands = state.get("_pending_character_commands") or []
     add_event = state.get("_pending_add_event") or False
     logger.debug(f"route_from_story: commands={commands}, add_event={add_event}")
@@ -175,26 +176,39 @@ class _StoryNodes:
         return {"messages": [AIMessage(content=self.config.greeting)]}
 
     async def story_node(self, state: StorytellerState) -> StorytellerState:
-        context = self._get_story_context(state.get("story"))
-        messages = trim_history(state["messages"], self.narrator_max_tokens, include_system=True)
-        logger.debug("routing to story narrator")
+        history = state["messages"]
         try:
+            context = self._get_story_context(state.get("story"))
+            messages = trim_history(history, self.narrator_max_tokens, include_system=True)
+            logger.debug("routing to story narrator")
             response = await self.invoke(StoryResponse, [SystemMessage(content=context), *messages])
+            return {
+                "messages": [AIMessage(content=response.response)],
+                "_narration_failed": False,
+                "_pending_character_commands": response.character_commands,
+                "_pending_add_event": response.add_event,
+                "phase": "story",
+                "status": None,
+            }
         except Exception as e:
             logger.error(f"story_node failed: {e}")
-            response = StoryResponse(
-                response=STRUCTURED_OUTPUT_ERROR,
-                character_commands=[],
-                add_event=False,
+            # World finalization can append a system message after the approval input.
+            submission = next(
+                (
+                    message
+                    for message in reversed(history)
+                    if not isinstance(message, SystemMessage)
+                ),
+                None,
             )
-        return {
-            "messages": [AIMessage(content=response.response)],
-            "_pending_response": response.response,
-            "_pending_character_commands": response.character_commands,
-            "_pending_add_event": response.add_event,
-            "phase": "story",
-            "status": None,
-        }
+            return {
+                "messages": (
+                    [RemoveMessage(id=submission.id)]
+                    if isinstance(submission, HumanMessage) and submission.id
+                    else []
+                ),
+                "_narration_failed": True,
+            }
 
     async def archive_node(self, state: StorytellerState) -> StorytellerState:
         """Generate a summary and queue a key event if the narrator requested one."""

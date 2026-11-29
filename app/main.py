@@ -11,22 +11,22 @@ from app.graph import Storyteller
 from app.utils import print_message, split_thinking
 
 
-async def process_single_message(storyteller: Storyteller, user_message: str, user_id: str):
-    """
-    Process a single message through the storyteller and display the response.
-    """
-    try:
-        response_text = await storyteller.tell(user_message, user_id)
-        thinking, visible = split_thinking(response_text)
-        if visible:
-            print_message(visible)
-        if thinking:
-            logger.info(f"Thinking: {thinking}\n")
-    except Exception:
-        traceback.print_exc()
+async def process_single_message(storyteller: Storyteller, user_message: str, user_id: str) -> bool:
+    """Display the turn result and report whether it succeeded."""
+    result = await storyteller.tell_result(user_message, user_id)
+    if result["type"] == "error":
+        print(result["text"])
+        return False
+
+    thinking, visible = split_thinking(result["text"])
+    if visible:
+        print_message(visible)
+    if thinking:
+        logger.info(f"Thinking: {thinking}\n")
+    return True
 
 
-async def handle_load(storyteller: Storyteller, user_id: str):
+async def handle_load(storyteller: Storyteller, user_id: str) -> bool:
     """Prompt user to pick a save and load it"""
     saves_dir = storyteller.saves_dir
     saves = persistence.list_saves(saves_dir) if saves_dir else []
@@ -64,6 +64,7 @@ async def handle_load(storyteller: Storyteller, user_id: str):
     save_data = persistence.load_story(selected["path"])
     await storyteller.load(save_data, user_id, user_id)
     print(f"[Loaded. Continuing from phase={selected['phase']}, turn={selected['turn']}]\n")
+    return True
 
 
 async def interactive_conversation(storyteller: Storyteller, user_id: str) -> None:
@@ -78,6 +79,7 @@ async def interactive_conversation(storyteller: Storyteller, user_id: str) -> No
     if greeting:
         print_message(greeting)
 
+    retrying_done = False
     while True:
         try:
             user_input = input("You: ").strip()
@@ -87,7 +89,7 @@ async def interactive_conversation(storyteller: Storyteller, user_id: str) -> No
 
             command = user_input.casefold()
             should_exit = command in {"exit", "quit", "q"}
-            if command == "done":
+            if command == "done" and not retrying_done:
                 state = await storyteller.get_state(user_id)
                 should_exit = state is None or not state["awaiting_feedback"]
             if should_exit:
@@ -96,11 +98,12 @@ async def interactive_conversation(storyteller: Storyteller, user_id: str) -> No
 
             # Handle /load command
             if command == "/load":
-                await handle_load(storyteller, user_id)
+                if await handle_load(storyteller, user_id):
+                    retrying_done = False
                 continue
 
-            # Process the message through the storyteller
-            await process_single_message(storyteller, user_input, user_id)
+            succeeded = await process_single_message(storyteller, user_input, user_id)
+            retrying_done = command == "done" and not succeeded
 
         except KeyboardInterrupt:
             print("\n\nInterrupted by user. Finishing conversation...")

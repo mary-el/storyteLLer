@@ -40,10 +40,6 @@ def _thread_id() -> str:
     return st.session_state.thread_id
 
 
-def _tell(text: str) -> str:
-    return asyncio.run(st.session_state.storyteller.tell(text, _USER_ID, _thread_id()))
-
-
 _REWRITE_KEYS = ("rewrite_message_id", "rewrite_draft", "rewrite_confirm", "rewrite_scroll")
 
 
@@ -139,6 +135,7 @@ def _load_save(save_meta: dict) -> None:
     st.session_state.thread_id = active_thread_id
     st.session_state.messages = _messages_from_save(save_data)
     st.session_state.bootstrapped = True  # skip auto-bootstrap; story already loaded
+    st.session_state.pop("failed_turn", None)
     _drop_rewrite_state()
 
 
@@ -147,6 +144,7 @@ def _new_story() -> None:
     st.session_state.thread_id = str(uuid.uuid4())
     st.session_state.messages = []
     st.session_state.bootstrapped = False
+    st.session_state.pop("failed_turn", None)
     _drop_rewrite_state()
 
 
@@ -262,22 +260,26 @@ def _render_history() -> None:
 
 
 def _submit_turn(user_input: str) -> None:
-    st.session_state.messages.append({"role": "user", "content": user_input})
-    with st.chat_message("user"):
-        st.markdown(user_input)
+    with st.spinner("Narrating…"):
+        try:
+            result = asyncio.run(
+                st.session_state.storyteller.tell_result(user_input, _USER_ID, _thread_id())
+            )
+        except Exception as e:
+            logger.error(f"UI tell failed: {e}")
+            result = {"type": "error", "text": STRUCTURED_OUTPUT_ERROR}
 
-    with st.chat_message("assistant"):
-        with st.spinner("Narrating…"):
-            try:
-                raw = _tell(user_input)
-            except Exception as e:
-                logger.error(f"UI tell failed: {e}")
-                st.error(STRUCTURED_OUTPUT_ERROR)
-                raw = STRUCTURED_OUTPUT_ERROR
-        text, thinking = _parse_response(raw)
-        _render_assistant_message(text, thinking)
-
-    st.session_state.messages.append({"role": "assistant", "content": text, "thinking": thinking})
+    if result["type"] == "error":
+        st.session_state.failed_turn = {"input": user_input, "error": result["text"]}
+    else:
+        st.session_state.pop("failed_turn", None)
+        text, thinking = _parse_response(result["text"])
+        st.session_state.messages.extend(
+            [
+                {"role": "user", "content": user_input},
+                {"role": "assistant", "content": text, "thinking": thinking},
+            ]
+        )
     st.rerun()
 
 
@@ -300,18 +302,8 @@ def _commit_rewrite() -> None:
 
     # Drop the chosen line and everything after it before the new reply exists.
     st.session_state.messages = kept
-    with st.spinner("Narrating…"):
-        try:
-            raw = _tell(text)
-        except Exception as e:
-            logger.error(f"UI tell failed: {e}")
-            st.error(STRUCTURED_OUTPUT_ERROR)
-            raw = STRUCTURED_OUTPUT_ERROR
-    reply, thinking = _parse_response(raw)
-    st.session_state.messages.append({"role": "user", "content": text})
-    st.session_state.messages.append({"role": "assistant", "content": reply, "thinking": thinking})
     st.session_state.rewrite_clear = True
-    st.rerun()
+    _submit_turn(text)
 
 
 _REWRITE_SCROLL_JS = """
@@ -371,6 +363,11 @@ def _render_composer() -> None:
     if st.session_state.get("rewrite_message_id"):
         _render_rewrite_composer()
         return
+    if failed_turn := st.session_state.get("failed_turn"):
+        st.error(failed_turn["error"])
+        st.text(failed_turn["input"])
+        if st.button("Retry", key="retry_turn"):
+            _submit_turn(failed_turn["input"])
     if user_input := st.chat_input("Your reply…"):
         _submit_turn(user_input)
 
