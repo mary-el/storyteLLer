@@ -1,6 +1,7 @@
 import asyncio
 
-from langchain_core.messages import AIMessage
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 
 from app import persistence
@@ -8,6 +9,7 @@ from app.agents.character_agent import CharacterAgent
 from app.agents.world_gen import WorldGenerator
 from app.config import load_app_config
 from app.graph import Storyteller
+from app.main import interactive_conversation
 from app.state.schemas import Character, Story, World
 from app.utils import EventResponse, StoryResponse
 
@@ -42,7 +44,7 @@ def test_world_wizard_resumes_and_enters_story_play(monkeypatch):
         }
         assert (await storyteller.get_state("player"))["pending_prompt"] == draft[-1]["text"]
 
-        assert await storyteller.tell("Done", "player") == "You step ashore."
+        assert await storyteller.tell("That draft looks good.", "player") == "You step ashore."
         return await storyteller.get_state("player")
 
     state = asyncio.run(play())
@@ -53,8 +55,119 @@ def test_world_wizard_resumes_and_enters_story_play(monkeypatch):
     assert state["turn"] == 2
     assert [message["content"] for message in state["messages"] if message["role"] == "user"] == [
         "A misty island",
-        "Done",
+        "That draft looks good.",
     ]
+
+
+@pytest.mark.parametrize(
+    ("failed_extraction", "revise_draft"),
+    [
+        pytest.param({"responses": []}, False, id="empty"),
+        pytest.param({"responses": [{"name": None}]}, True, id="invalid"),
+        pytest.param(RuntimeError("extractor unavailable"), False, id="raised"),
+    ],
+)
+def test_world_extraction_failure_can_be_retried(
+    monkeypatch, tmp_path, failed_extraction, revise_draft
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    draft = "A misty island takes shape."
+    revision = "An island with a harbor takes shape."
+    draft_replies = iter([draft, revision])
+    draft_requests = []
+    narrations = []
+    results = iter([failed_extraction, {"responses": [World(name="Misty Island")]}])
+
+    async def describe_world(self, messages):
+        latest = next(
+            message.content for message in reversed(messages) if isinstance(message, HumanMessage)
+        )
+        draft_requests.append(latest)
+        return AIMessage(content="done" if latest.casefold() == "done" else next(draft_replies))
+
+    class WorldExtractor:
+        async def ainvoke(self, request):
+            result = next(results)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+    async def narrate(llm, schema, messages):
+        narrations.append("You step ashore.")
+        return StoryResponse(response=narrations[-1])
+
+    monkeypatch.setattr(ChatOpenAI, "ainvoke", describe_world)
+    monkeypatch.setattr(WorldGenerator, "_create_extractor", lambda self: WorldExtractor())
+    monkeypatch.setattr("app.graph.invoke_structured", narrate)
+    config = load_app_config().model_copy(update={"saves_dir": str(tmp_path)})
+    storyteller = Storyteller(config=config)
+
+    async def play():
+        await storyteller.init("player")
+        assert await storyteller.tell("A misty island", "player") == draft
+
+        events = [event async for event in storyteller.tell_stream("Done", "player")]
+        prompt = events[-1]
+        assert prompt["type"] == "message"
+        assert prompt["awaiting_feedback"] is True
+        assert "retry" in prompt["text"].lower()
+        paused = await storyteller.get_state("player")
+        assert paused["phase"] == "world"
+        assert paused["story"] is None
+        assert paused["pending_prompt"] == prompt["text"]
+        assert not narrations
+        assert not list(tmp_path.glob("*.json"))
+
+        if revise_draft:
+            assert await storyteller.tell("Add a harbor", "player") == revision
+            assert (await storyteller.get_state("player"))["pending_prompt"] == revision
+            assert not narrations
+
+        assert await storyteller.tell("dOnE", "player") == "You step ashore."
+        return await storyteller.get_state("player")
+
+    state = asyncio.run(play())
+    assert state["phase"] == "story"
+    assert state["awaiting_feedback"] is False
+    assert state["story"]["world"]["name"] == "Misty Island"
+    assert narrations == ["You step ashore."]
+    expected_requests = ["A misty island", "Add a harbor"] if revise_draft else ["A misty island"]
+    assert draft_requests == expected_requests
+    assert draft in [message["content"] for message in state["messages"]]
+    assert len(state["story"]["turn_summaries"]) == 1
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+def test_cli_done_approves_a_waiting_draft_and_exits_story(monkeypatch, capsys):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    inputs = iter(["A misty island", "dOnE", "done"])
+
+    async def describe_world(self, messages):
+        return AIMessage(content="A misty island takes shape.")
+
+    class WorldExtractor:
+        async def ainvoke(self, request):
+            return {"responses": [World(name="Misty Island")]}
+
+    async def narrate(llm, schema, messages):
+        return StoryResponse(response="You step ashore.")
+
+    monkeypatch.setattr("builtins.input", lambda prompt: next(inputs, "exit"))
+    monkeypatch.setattr(ChatOpenAI, "ainvoke", describe_world)
+    monkeypatch.setattr(WorldGenerator, "_create_extractor", lambda self: WorldExtractor())
+    monkeypatch.setattr("app.graph.invoke_structured", narrate)
+    config = load_app_config().model_copy(update={"saves_dir": ""})
+    storyteller = Storyteller(config=config)
+
+    async def play():
+        await interactive_conversation(storyteller, "player")
+        return await storyteller.get_state("player")
+
+    state = asyncio.run(play())
+    assert state["phase"] == "story"
+    assert state["turn"] == 2
+    assert capsys.readouterr().out.count("You step ashore.") == 1
+    assert list(inputs) == []
 
 
 def test_character_and_archive_branches_finalize_once(monkeypatch, tmp_path):

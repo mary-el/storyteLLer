@@ -51,7 +51,7 @@ python -m app.main
 python -m app.main --user-id user123
 ```
 
-Type `/load` to pick a saved world and resume. Type `exit`, `quit`, or `done` to finish.
+Type `/load` to pick a saved world and resume. Type `exit` or `quit` to finish. When the world wizard asks for feedback, type `done` to approve the current draft or retry world creation. During the story, `done` exits.
 
 **Streamlit UI**
 
@@ -155,10 +155,12 @@ flowchart TD
 ```mermaid
 flowchart TD
   initialize_object --> generate_description
-  human_feedback --> generate_description
-  generate_description -->|not_done| human_feedback
-  generate_description -->|done| extract
-  extract --> END
+  human_feedback -->|revision| generate_description
+  human_feedback -->|done| extract
+  generate_description -->|draft| human_feedback
+  generate_description -->|approval| extract
+  extract -->|success| END
+  extract -->|failure| human_feedback
 ```
 
 ## Development

@@ -79,81 +79,51 @@ class ObjectGenerator(ABC):
         """Return the field name in state (e.g., 'character', 'world')"""
         raise NotImplementedError("Subclasses must implement this property")
 
-    async def initialize_object_node(self, state: StorytellerState):
-        """Initialize the object with an ID if it doesn't exist."""
-        obj = self.object_class()
-        logger.debug(f"Object initialized: {obj}")
-        return {"generated_object": obj}
+    async def initialize_object_node(self, state: StorytellerState) -> StorytellerState:
+        """Start a wizard run with no extracted object."""
+        return {"generated_object": None, "status": "in_progress"}
 
-    async def extract(self, state: StorytellerState):
-        """
-        Extract the object from the conversation.
-        """
-        logger.debug(f"Extracting object {state.get('user_id', 'default')} from description")
-        messages = state.get("messages", [])
-        # Trim messages to avoid token limits and potential serialization issues
-        trimmed_messages = self.trim_messages(messages)
-        existing_object = state.get("generated_object")
-        # Access attribute directly since existing_object is a Pydantic model, not a dict
-        field_value = getattr(existing_object, self.object_field_name)
-        existing_object_obj = field_value.model_dump()
-        # Get the tool name (class name)
-        tool_name = self.entity_class.__name__
+    async def extract(self, state: StorytellerState) -> StorytellerState:
+        """Extract and validate an object before publishing it to graph state."""
+        entity_class = self.entity_class
         try:
-            # Invoke extractor
             result = await self.trustcall_extractor.ainvoke(
                 {
-                    "messages": trimmed_messages
+                    "messages": self.trim_messages(state.get("messages", []))
                     + [SystemMessage(content=self.extraction_instructions)],
-                    "existing": {tool_name: existing_object_obj},
+                    "existing": {entity_class.__name__: entity_class().model_dump()},
                 }
             )
-
-            if len(result["responses"]) == 0:
-                return {}
-
-            # Extract object - handle both dict and object cases
-            object_response = result["responses"][0]
-            logger.debug(f"Object response: {object_response}")
-            # Set attribute directly since existing_object is a Pydantic model, not a dict
-            setattr(existing_object, self.object_field_name, object_response)
-            logger.debug(f"Object extracted: {existing_object.object_id}, {existing_object}")
-            # Write the object to state
-            return {"generated_object": existing_object}
+            responses = result.get("responses")
+            if responses:
+                entity = entity_class.model_validate(responses[0])
+                return {"generated_object": self.object_class(**{self.object_field_name: entity})}
+            logger.warning("Object extraction returned no responses")
         except Exception as e:
             logger.error(f"Error extracting object: {e}")
-            return {}
+        return {"generated_object": None, "status": "extraction_failed"}
 
-    async def human_feedback(self, state: StorytellerState):
-        """Node that interrupts to request human feedback, returns feedback on resume"""
-        logger.debug("Requesting human feedback via interrupt()")
-        # interrupt() will pause execution and wait for Command(resume=...)
-        # On resume, it returns the value passed to Command(resume=value)
-        # Payload shown to the client while paused — must not be the user's last line (that
-        # looked like the model "echoing" the first query). Resume still uses the next message.
-        hint = (
-            f"Continue the conversation to build this {self.object_field_name}: "
-            "add detail, refine, or say when you are satisfied."
-        )
-        draft = _last_assistant_text(state.get("messages", []))
-        payload: dict = {"hint": hint, "draft": draft}
-
-        # Call interrupt() - this will pause on first call, return feedback value on resume
-        feedback = interrupt(payload)
+    async def human_feedback(self, state: StorytellerState) -> StorytellerState:
+        """Wait for the player to approve or revise the draft."""
+        if state.get("status") == "extraction_failed":
+            hint = (
+                f"Couldn't finish creating the {self.object_field_name}. "
+                "Type 'done' to retry, or describe what you'd like to change."
+            )
+            draft = None
+        else:
+            hint = "Add detail, or type 'done' to approve the draft."
+            draft = _last_assistant_text(state.get("messages", []))
+        feedback = interrupt({"hint": hint, "draft": draft})
         logger.info(f"Received feedback from interrupt: {feedback}")
+        return {
+            "messages": [HumanMessage(content=feedback)],
+            "status": "created" if feedback.strip().casefold() == "done" else "in_progress",
+        }
 
-        # Add feedback as HumanMessage to continue the conversation
-        return {"messages": [HumanMessage(content=feedback)]}
-
-    def should_extract(self, state: StorytellerState):
-        """Extract exactly once, right before finalizing; otherwise keep gathering feedback."""
-        status = state.get("status", "in_progress")
-        if status == "created":
-            logger.debug("Object finished — extracting before finalizing")
-            return "extract"
-
-        logger.debug("Continuing to human feedback")
-        return "human_feedback"
+    @staticmethod
+    def should_extract(state: StorytellerState) -> bool:
+        return state.get("status") == "created"
 
     async def generate_description(self, state: StorytellerState):
         """Generate a description of the object."""
@@ -172,7 +142,7 @@ class ObjectGenerator(ABC):
         end_time = time.time()
         logger.debug(f"Time taken: {end_time - start_time} seconds")
         if visible.lower().strip() == "done":
-            logger.debug("Object created")
+            logger.debug("Draft approved")
             return {"status": "created"}
         return {
             "messages": [AIMessage(content=visible, response_metadata=answer.response_metadata)]
@@ -198,12 +168,17 @@ class ObjectGenerator(ABC):
 
         # Run generation on the first user message immediately; interrupt only after a draft exists.
         builder.add_edge("initialize_object", "generate_description")
-        builder.add_edge("human_feedback", "generate_description")
-        # Keep gathering feedback until the object is finished, then extract exactly once.
         builder.add_conditional_edges(
-            "generate_description", self.should_extract, ["extract", "human_feedback"]
+            "human_feedback", self.should_extract, {True: "extract", False: "generate_description"}
         )
-        builder.add_edge("extract", END)
+        builder.add_conditional_edges(
+            "generate_description", self.should_extract, {True: "extract", False: "human_feedback"}
+        )
+        builder.add_conditional_edges(
+            "extract",
+            lambda state: state.get("generated_object") is not None,
+            {True: END, False: "human_feedback"},
+        )
         # Compile with checkpoint saver
         # NodeInterrupt in human_feedback will propagate to parent graph automatically
         self.graph = builder.compile(checkpointer=self.checkpointer)

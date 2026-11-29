@@ -71,7 +71,8 @@ async def interactive_conversation(storyteller: Storyteller, user_id: str) -> No
     Run an interactive conversation loop with the storyteller.
     """
     print("\n=== Interactive Storyteller ===")
-    print("Type 'exit', 'quit', or 'done' to finish.")
+    print("Type 'exit' or 'quit' to finish.")
+    print("Type 'done' to approve or retry a world draft. During the story, 'done' exits.")
     print("Type '/load' to resume a saved world.\n")
     greeting = await storyteller.init(user_id)
     if greeting:
@@ -84,13 +85,17 @@ async def interactive_conversation(storyteller: Storyteller, user_id: str) -> No
             if not user_input:
                 continue
 
-            # Check for exit commands
-            if user_input.lower() in ["exit", "quit", "done", "q"]:
+            command = user_input.casefold()
+            should_exit = command in {"exit", "quit", "q"}
+            if command == "done":
+                state = await storyteller.get_state(user_id)
+                should_exit = state is None or not state["awaiting_feedback"]
+            if should_exit:
                 print("\nFinishing conversation...")
                 break
 
             # Handle /load command
-            if user_input.lower() == "/load":
+            if command == "/load":
                 await handle_load(storyteller, user_id)
                 continue
 

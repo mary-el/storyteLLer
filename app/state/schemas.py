@@ -151,9 +151,9 @@ def _story_reducer(current: Any, update: Any) -> Optional[Story]:
 class State(MessagesState):
     """State for ObjectGenerator subgraphs and Storyteller graph"""
 
-    status: NotRequired[Literal["created", "in_progress"]]
+    status: NotRequired[Literal["created", "in_progress", "extraction_failed"] | None]
     user_id: NotRequired[str]
-    generated_object: NotRequired[BaseObject]
+    generated_object: NotRequired[BaseObject | None]
 
 
 class StorytellerState(State):
