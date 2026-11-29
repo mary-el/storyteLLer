@@ -38,9 +38,7 @@ Copy [`.env.example`](.env.example) to `.env` and add your API key:
 OPENAI_API_KEY=your_key_here
 ```
 
-The default config points at Groq's OpenAI-compatible API (`openai/gpt-oss-120b`). Any OpenAI-compatible provider works — edit the `llm` section (`model`, `base_url`) in [`app/config/default.yaml`](app/config/default.yaml) and set `OPENAI_API_KEY` to that provider's key.
-
-Configuration lives in [`app/config/default.yaml`](app/config/default.yaml). Override the path with `APP_CONFIG_PATH`. Key sections: `llm`, `story_narrator`, `story_update`, `agents`, `saves_dir`.
+The default provider and model come from `llm.base_url` and `llm.model` in [`app/config/default.yaml`](app/config/default.yaml). To use another OpenAI-compatible provider, set those fields and use its key for `OPENAI_API_KEY`. Set `APP_CONFIG_PATH` to load your own YAML configuration.
 
 ## Run
 

@@ -29,6 +29,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["app*"]
 
+[tool.setuptools.package-data]
+"app.config" = ["default.yaml"]
+
 [dependency-groups]
 dev = [
     "httpx2>=2.13.1",
