@@ -63,7 +63,6 @@ class Storyteller:
         self.world_generator = WorldGenerator(
             self.llm,
             self.checkpointer,
-            langdev=langdev,
             app_config=self.config,
         )
         self.graph = self.build_graph()

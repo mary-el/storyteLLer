@@ -11,7 +11,7 @@ Lightweight LangGraph-based storytelling assistant: build a **world**, then run 
 ## Highlights
 
 - **Multi-agent LangGraph architecture** — a top-level graph with a story narrator, character agent, and `story_update` archivist, driven by structured JSON routing decisions.
-- **Human-in-the-loop world generation** — world creation runs as a reusable subgraph (`ObjectGenerator`) that iterates on user feedback and extracts a structured Pydantic object via [trustcall](https://github.com/hinthornw/trustcall) JSON-patching.
+- **Human-in-the-loop world generation** — the world wizard iterates on user feedback and extracts a structured `World` via [trustcall](https://github.com/hinthornw/trustcall) JSON-patching.
 - **On-demand character agent** — characters are created and patched in the background (trustcall extraction, no interactive wizard) whenever the narrator mentions a new or changed character; the model itself resolves which character each mention refers to, using the full character list.
 - **Rolling story memory** — a `Story` aggregate in graph state (world, characters, rolling summary, events, and one summary snapshot per story turn) that the narrator sees each turn and that is saved to disk.
 - **Rewrite a message** — edit an earlier user line and continue from there. That line and everything after it are dropped, including later events; the world and characters stay.
@@ -125,7 +125,7 @@ Autosave replaces the previous file after the new file is complete. If saving fa
 
 ## Pipeline overview
 
-1. **World (once)** — Until `story.world` is set, each new user turn starts at `generate_world`. Once finished, `finalize_world` merges the `WorldObject` into [`Story`](app/state/schemas.py) and `phase` becomes `story` — there's no separate setup phase.
+1. **World (once)** — Until `story.world` is set, each new user turn starts at `generate_world`. Once extraction succeeds, `finalize_world` stores the `World` in [`Story`](app/state/schemas.py) and sets `phase` to `story`.
 2. **Story** — Every turn after that goes to the `story` narrator, which always writes a reply and may additionally flag:
    - **`character_commands`** — one plain-language line per character newly introduced or changed this turn (no ids); routes (in parallel with the below) to `character_agent`, which resolves each command in its own trustcall call against the full character list and either patches an existing character or creates a new one.
    - **`add_event`** — a key event worth archiving; routes (in parallel) to `archive`.
@@ -162,7 +162,7 @@ flowchart TD
   finalize_turn --> END
 ```
 
-## World subgraph (`ObjectGenerator`)
+## World subgraph (`WorldGenerator`)
 
 ```mermaid
 flowchart TD

@@ -41,7 +41,7 @@ class ObjectGeneratorConfig(BaseModel):
 
 
 class ObjectAgentConfig(BaseModel):
-    """Shared prompts for object generators (currently just world)."""
+    """Prompts for the world wizard."""
 
     generation_instructions: str
     extraction_instructions: str

@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from app.config import AppConfig
 from app.history import user_messages
-from app.state.schemas import Story, StoryEvent, StorytellerState, TurnSummary
+from app.state.schemas import Story, StoryEvent, StorytellerState, TurnSummary, WorldObject
 from app.utils import EventResponse, StoryResponse, logger, message_text, trim_history
 
 FINALIZE_TURN = "finalize_turn"
@@ -50,7 +50,7 @@ def build_story_graph(
     graph.add_conditional_edges(START, next_after_start, ["greeting", "generate_world", "story"])
     graph.add_edge("greeting", END)
     graph.add_edge("generate_world", "finalize_world")
-    graph.add_conditional_edges("finalize_world", after_finalize_world, ["story", "generate_world"])
+    graph.add_edge("finalize_world", "story")
 
     graph.add_conditional_edges(
         "story", route_from_story, ["archive", "character_agent", FINALIZE_TURN, END]
@@ -66,18 +66,6 @@ def next_after_start(state: StorytellerState) -> Literal["greeting", "generate_w
     if story is not None and story.world is not None:
         return "story"
     return "generate_world" if state.get("messages") else "greeting"
-
-
-def after_finalize_world(state: StorytellerState) -> Literal["story", "generate_world"]:
-    """Return to the wizard if a turn ended before it produced a world."""
-    story = state.get("story")
-    if story is None or story.world is None:
-        logger.warning(
-            "after_finalize_world: no world in state yet; routing back to generate_world "
-            "instead of entering story"
-        )
-        return "generate_world"
-    return "story"
 
 
 def route_from_story(state: StorytellerState) -> list[str]:
@@ -97,18 +85,18 @@ def route_from_story(state: StorytellerState) -> list[str]:
 def finalize_world_node(state: StorytellerState) -> StorytellerState:
     """Merge the generated world into the story and enter the story phase."""
     logger.debug("Finalizing world generation")
-    generated_object = state.get("generated_object")
-    if not generated_object:
-        return {}
+    world = state.get("generated_world")
+    if world is None:
+        raise RuntimeError("World wizard finished without an extracted world")
     story = state.get("story") or Story()
+    world_event = WorldObject(world=world)
     return {
         "messages": [
-            SystemMessage(
-                content=f"SYSTEM_EVENT: OBJECT_CREATED: {generated_object.model_dump_json()}"
-            )
+            SystemMessage(content=f"SYSTEM_EVENT: OBJECT_CREATED: {world_event.model_dump_json()}")
         ],
-        "generated_object": None,
-        "story": story.model_copy(update={"world": generated_object.world}),
+        "generated_world": None,
+        "world_status": None,
+        "story": story.model_copy(update={"world": world}),
         "phase": "story",
     }
 
@@ -188,7 +176,6 @@ class _StoryNodes:
                 "_pending_character_commands": response.character_commands,
                 "_pending_add_event": response.add_event,
                 "phase": "story",
-                "status": None,
             }
         except Exception as e:
             logger.error(f"story_node failed: {e}")

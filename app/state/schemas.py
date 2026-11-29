@@ -148,17 +148,17 @@ def _story_reducer(current: Any, update: Any) -> Optional[Story]:
     return coerce_story(update if update is not None else current)
 
 
-class State(MessagesState):
-    """State for ObjectGenerator subgraphs and Storyteller graph"""
+class WorldWizardState(MessagesState):
+    """Channels shared with the world wizard."""
 
-    status: NotRequired[Literal["created", "in_progress", "extraction_failed"] | None]
-    user_id: NotRequired[str]
-    generated_object: NotRequired[BaseObject | None]
+    world_status: NotRequired[Literal["approved", "drafting", "extraction_failed"] | None]
+    generated_world: NotRequired[World | None]
 
 
-class StorytellerState(State):
+class StorytellerState(WorldWizardState):
     """Top-level graph state: running story aggregate + pipeline phase."""
 
+    user_id: NotRequired[str]
     story: NotRequired[Annotated[Optional[Story], _story_reducer]]
     phase: NotRequired[StoryStep]
     # Routing metadata written by each attempt to narrate a turn.
