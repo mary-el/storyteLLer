@@ -3,6 +3,7 @@ import json
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, message_to_dict
+from langchain_openai import ChatOpenAI
 from streamlit.testing.v1 import AppTest
 
 from app import persistence
@@ -33,11 +34,12 @@ def _transcript(at: AppTest) -> list[tuple[str, str]]:
     return rows
 
 
-def _load_transcript(storyteller: Storyteller) -> list[dict]:
+def _load_transcript(storyteller: Storyteller) -> None:
     story = Story(
         title="Fog",
         summary="The fog lifts.",
         world=World(name="Ithaca"),
+        world_locked_fields=["name"],
         characters=[CharacterObject(character=Character(name="Odysseus"))],
         events=[StoryEvent(turn=1, event="Set sail.")],
         turn_summaries=[
@@ -58,16 +60,9 @@ def _load_transcript(storyteller: Storyteller) -> list[dict]:
         "turn": 1,
     }
     asyncio.run(storyteller.load(save, "1", "t1"))
-    return [
-        {"role": "assistant", "content": "Hello", "thinking": None},
-        {"role": "user", "content": "look"},
-        {"role": "assistant", "content": "You look.", "thinking": None},
-        {"role": "user", "content": "go north"},
-        {"role": "assistant", "content": "The fog lifts.", "thinking": None},
-    ]
 
 
-def _app(storyteller: Storyteller, messages: list[dict], monkeypatch) -> AppTest:
+def _app(storyteller: Storyteller, monkeypatch) -> AppTest:
     import streamlit as st
 
     from app import ui
@@ -76,29 +71,24 @@ def _app(storyteller: Storyteller, messages: list[dict], monkeypatch) -> AppTest
     at = AppTest.from_function(_page, default_timeout=30)
     at.session_state.storyteller = storyteller
     at.session_state.thread_id = "t1"
-    at.session_state.messages = messages
-    at.session_state.bootstrapped = True
     at.session_state.editor_page = st.Page(lambda: None, title="World", url_path="editor")
     return at
 
 
 def test_rewrite_fills_composer_and_confirm_truncates_before_reply(storyteller, monkeypatch):
-    messages = _load_transcript(storyteller)
-    seen: dict = {}
+    _load_transcript(storyteller)
+    seen = []
 
-    async def fake_tell_result(query, user_id, thread_id=None):
-        import streamlit as st
+    async def narrate(llm, schema, messages):
+        seen.extend(
+            (message.type, message.content)
+            for message in messages
+            if isinstance(message, (AIMessage, HumanMessage))
+        )
+        return StoryResponse(response=json.dumps({"response": "A new reply."}))
 
-        seen["query"] = query
-        seen["messages"] = [(m["role"], m["content"]) for m in st.session_state.messages]
-        return {
-            "type": "message",
-            "text": json.dumps({"response": "A new reply."}),
-            "awaiting_feedback": False,
-        }
-
-    storyteller.tell_result = fake_tell_result
-    at = _app(storyteller, messages, monkeypatch).run()
+    monkeypatch.setattr("app.graph.invoke_structured", narrate)
+    at = _app(storyteller, monkeypatch).run()
     assert not at.exception
 
     for message in at.chat_message:
@@ -128,32 +118,27 @@ def test_rewrite_fills_composer_and_confirm_truncates_before_reply(storyteller, 
 
     next(button for button in at.button if button.key == "confirm_rewrite").click().run()
     assert not at.exception
-    assert seen["query"] == "look again"
-    assert ("user", "go north") not in seen["messages"]
-    assert ("assistant", "The fog lifts.") not in seen["messages"]
-    assert ("assistant", "You look.") not in seen["messages"]
-    assert ("user", "look again") not in seen["messages"]
-    assert ("assistant", "A new reply.") not in seen["messages"]
+    assert seen == [("human", "look again")]
     expected = [
         ("assistant", "Hello"),
         ("user", "look again"),
         ("assistant", "A new reply."),
     ]
-    assert [(row["role"], row["content"]) for row in at.session_state.messages] == expected
-    assert _transcript(at)[: len(expected)] == expected
+    assert _transcript(at) == expected
     assert len(at.chat_input) == 1
 
     snap = asyncio.run(
         storyteller.graph.aget_state({"configurable": {"user_id": "1", "thread_id": "t1"}})
     )
-    assert [message.id for message in snap.values["messages"]] == ["greet"]
+    assert snap.values["messages"][0].id == "greet"
     assert snap.values["story"].world.name == "Ithaca"
     assert snap.values["story"].characters[0].character.name == "Odysseus"
+    assert snap.values["story"].world_locked_fields == ["name"]
 
 
 def test_cancel_rewrite_restores_chat_input(storyteller, monkeypatch):
-    messages = _load_transcript(storyteller)
-    at = _app(storyteller, messages, monkeypatch).run()
+    _load_transcript(storyteller)
+    at = _app(storyteller, monkeypatch).run()
     next(button for button in at.button if button.key == "rewrite_msg-2").click().run()
     assert at.text_area[0].value == "go north"
     assert ("user", "go north") not in _transcript(at)
@@ -178,8 +163,8 @@ def test_confirmed_rewrite_keeps_earlier_events_with_real_graph(storyteller, mon
         return EventResponse(summary="Sailing south", title="Sea", event="Turned south")
 
     monkeypatch.setattr("app.graph.invoke_structured", narrator)
-    messages = _load_transcript(storyteller)
-    at = _app(storyteller, messages, monkeypatch).run()
+    _load_transcript(storyteller)
+    at = _app(storyteller, monkeypatch).run()
     next(b for b in at.button if b.key == "rewrite_msg-2").click().run()
     at.text_area[0].set_value("go south")
     next(b for b in at.button if b.key == "send_rewrite").click().run()
@@ -212,8 +197,8 @@ def test_chat_retries_narration_without_showing_failed_turn_in_history(
         return outcome
 
     monkeypatch.setattr("app.graph.invoke_structured", narrate)
-    messages = _load_transcript(storyteller)
-    at = _app(storyteller, messages, monkeypatch).run()
+    _load_transcript(storyteller)
+    at = _app(storyteller, monkeypatch).run()
     prefix = _transcript(at)
     if rewriting:
         prefix = prefix[:3]
@@ -244,8 +229,8 @@ def test_chat_shows_save_warning_until_the_next_save(storyteller, tmp_path, monk
 
     monkeypatch.setattr("app.graph.invoke_structured", narrate)
     storyteller.saves_dir = tmp_path
-    messages = _load_transcript(storyteller)
-    at = _app(storyteller, messages, monkeypatch).run()
+    _load_transcript(storyteller)
+    at = _app(storyteller, monkeypatch).run()
 
     with monkeypatch.context() as patch:
         patch.setattr(persistence, "save_story", disk_failure)
@@ -258,3 +243,48 @@ def test_chat_shows_save_warning_until_the_next_save(storyteller, tmp_path, monk
     assert not at.warning
     [path] = tmp_path.glob("*.json")
     assert persistence.load_story(path)["turn"] == 4
+
+
+def test_rewrite_second_feedback_while_the_world_wizard_is_paused(storyteller, monkeypatch):
+    drafts = {
+        "An island": "An island takes shape.",
+        "Add a harbor": "The island now has a harbor.",
+        "Add a lighthouse": "The island now has a lighthouse.",
+    }
+    requests = []
+
+    async def describe_world(self, messages):
+        latest = next(
+            message.content for message in reversed(messages) if isinstance(message, HumanMessage)
+        )
+        requests.append(latest)
+        return AIMessage(content=drafts[latest])
+
+    monkeypatch.setattr(ChatOpenAI, "ainvoke", describe_world)
+    at = _app(storyteller, monkeypatch).run()
+    at.chat_input[0].set_value("An island").run()
+    first = asyncio.run(storyteller.get_state("1", "t1"))
+
+    at.chat_input[0].set_value("Add a harbor").run()
+    before = asyncio.run(storyteller.get_state("1", "t1"))
+    assert before["turn"] == 2
+    assert before["messages"][:-2] == first["messages"]
+    removed_id = before["messages"][-2]["id"]
+
+    next(button for button in at.button if button.key == f"rewrite_{removed_id}").click().run()
+    assert at.text_area[0].value == "Add a harbor"
+    at.text_area[0].set_value("Add a lighthouse")
+    next(button for button in at.button if button.key == "send_rewrite").click().run()
+    next(button for button in at.button if button.key == "confirm_rewrite").click().run()
+    assert not at.exception
+
+    after = asyncio.run(storyteller.get_state("1", "t1"))
+    assert after["awaiting_feedback"] is True
+    assert after["turn"] == 2
+    assert after["messages"][:-2] == first["messages"]
+    assert after["messages"][-2]["id"] != removed_id
+    assert _transcript(at)[-2:] == [
+        ("user", "Add a lighthouse"),
+        ("assistant", "The island now has a lighthouse."),
+    ]
+    assert requests == ["An island", "Add a harbor", "Add a lighthouse"]

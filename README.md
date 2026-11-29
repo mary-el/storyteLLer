@@ -104,6 +104,8 @@ If autosave fails, the turn's `message` event or the edit or rewind response inc
 
 Rewind uses the `id` from thread state. An unknown id, or an id that is not a user message, returns `404`. A rewind while a turn is running returns `409`. After rewind, send the edited text with the turns route.
 
+Thread state includes the active wizard transcript while world setup is paused. Rewinding wizard feedback keeps the earlier draft and lets the next submitted message continue the wizard.
+
 World and character patches replace the whole object (omitted fields use schema defaults) and write the save file. Creating a character appends one; an empty body uses schema defaults and a server-assigned id. Deleting a character removes that id and keeps the rest of the cast in order. These edits return `409` while a turn is running or the world wizard is waiting for feedback, `404` when the thread has no world yet (or the character id is unknown), and `422` when a locked field name is not on that model.
 
 ```bash

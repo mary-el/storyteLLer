@@ -8,8 +8,9 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, Remove
 from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command
+from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel
 
 from app import persistence
@@ -34,6 +35,14 @@ dotenv.load_dotenv()
 
 def _thread_config(user_id: str, thread_id: str | None) -> RunnableConfig:
     return {"configurable": {"user_id": user_id, "thread_id": thread_id or user_id}}
+
+
+def _checkpoint_messages(snapshot: StateSnapshot) -> list[BaseMessage]:
+    if snapshot.interrupts:
+        for task in snapshot.tasks:
+            if task.name == "generate_world" and isinstance(task.state, StateSnapshot):
+                return task.state.values.get("messages", [])
+    return snapshot.values.get("messages", [])
 
 
 class Storyteller:
@@ -172,13 +181,15 @@ class Storyteller:
     async def tell(self, query: str, user_id: str, thread_id: str | None = None) -> str:
         return (await self.tell_result(query, user_id, thread_id))["text"]
 
-    async def get_state(self, user_id: str, thread_id: str | None = None) -> dict | None:
+    async def get_state(
+        self, user_id: str, thread_id: str | None = None, *, include_raw_text: bool = False
+    ) -> dict | None:
         """Snapshot of a thread for display; None if the thread has never run."""
-        snap = await self.graph.aget_state(_thread_config(user_id, thread_id))
+        snap = await self.graph.aget_state(_thread_config(user_id, thread_id), subgraphs=True)
         values = snap.values or {}
         if not values:
             return None
-        messages = values.get("messages", [])
+        messages = _checkpoint_messages(snap)
         history: list[dict] = []
         for message in messages:
             if isinstance(message, HumanMessage):
@@ -187,7 +198,8 @@ class Storyteller:
                 role = "assistant"
             else:
                 continue
-            text = strip_thinking(message_text(message))
+            content = message_text(message)
+            text = str(content) if include_raw_text else strip_thinking(content)
             if text:
                 history.append({"role": role, "content": text, "id": message.id or ""})
         story = coerce_story(values.get("story"))
@@ -246,9 +258,9 @@ class Storyteller:
         Raises KeyError when the id is missing or is not a user message.
         """
         config = _thread_config(user_id, thread_id)
-        snap = await self.graph.aget_state(config)
+        snap = await self.graph.aget_state(config, subgraphs=True)
         values = snap.values or {}
-        messages = list(values.get("messages") or [])
+        messages = _checkpoint_messages(snap)
         cut = next(
             (
                 index
@@ -263,7 +275,7 @@ class Storyteller:
         cut_turn = len(user_messages(messages[:cut])) + 1
         story = coerce_story(values.get("story"))
         update: dict = {
-            "messages": [RemoveMessage(id=message.id) for message in messages[cut:] if message.id],
+            "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *messages[:cut]],
         }
         if story is not None:
             update["story"] = rewound_story(story, cut_turn)

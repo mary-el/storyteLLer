@@ -9,12 +9,11 @@ from datetime import datetime
 
 import dotenv
 import streamlit as st
-from langchain_core.messages import AIMessage, HumanMessage
 
 from app import persistence
 from app.graph import Storyteller
 from app.state.schemas import coerce_story
-from app.utils import STRUCTURED_OUTPUT_ERROR, logger, split_thinking
+from app.utils import STRUCTURED_OUTPUT_ERROR, logger, split_thinking, strip_thinking
 
 dotenv.load_dotenv()
 
@@ -27,10 +26,6 @@ _USER_ID = "1"
 def _init_session() -> None:
     if "storyteller" not in st.session_state:
         st.session_state.storyteller = Storyteller()
-    if "messages" not in st.session_state:
-        st.session_state.messages: list[dict] = []
-    if "bootstrapped" not in st.session_state:
-        st.session_state.bootstrapped = False
     if "thread_id" not in st.session_state:
         st.session_state.thread_id = str(uuid.uuid4())
     st.session_state.user_id = _USER_ID
@@ -54,35 +49,6 @@ def _consume_rewrite_clear() -> None:
         _drop_rewrite_state()
 
 
-def _graph_user_message_ids() -> list[str]:
-    """User-message ids in transcript order. Session rows do not store ids."""
-    state = asyncio.run(st.session_state.storyteller.get_state(_USER_ID, _thread_id()))
-    if not state:
-        return []
-    return [
-        message["id"]
-        for message in state["messages"]
-        if message["role"] == "user" and message.get("id")
-    ]
-
-
-def _messages_before(user_message_id: str) -> list[dict] | None:
-    """Session rows kept when rewriting this user message, or None if it is gone."""
-    user_ids = _graph_user_message_ids()
-    kept: list[dict] = []
-    user_index = 0
-    for msg in st.session_state.messages:
-        if msg.get("role") != "user":
-            kept.append(msg)
-            continue
-        message_id = user_ids[user_index] if user_index < len(user_ids) else ""
-        user_index += 1
-        if message_id == user_message_id:
-            return kept
-        kept.append(msg)
-    return None
-
-
 def _parse_response(raw: str) -> tuple[str, str | None]:
     thinking, visible = split_thinking(raw)
     try:
@@ -100,29 +66,7 @@ def _render_assistant_message(content: str, thinking: str | None = None) -> None
             st.markdown(thinking)
 
 
-def _current_story():
-    config = {"configurable": {"user_id": _USER_ID, "thread_id": _thread_id()}}
-    snap = asyncio.run(st.session_state.storyteller.graph.aget_state(config))
-    return coerce_story((snap.values or {}).get("story"))
-
-
 # ── sidebar ───────────────────────────────────────────────────────────────────
-
-
-def _messages_from_save(save_data: dict) -> list[dict]:
-    """Rebuild UI chat history from persisted graph messages."""
-    restored: list[dict] = []
-    for msg in persistence.reconstruct_messages(save_data.get("messages", [])):
-        if isinstance(msg, HumanMessage):
-            text = str(msg.content).strip() if msg.content is not None else ""
-            if text:
-                restored.append({"role": "user", "content": text})
-            continue
-        if isinstance(msg, AIMessage):
-            text, thinking = _parse_response(str(msg.content) if msg.content is not None else "")
-            if text:
-                restored.append({"role": "assistant", "content": text, "thinking": thinking})
-    return restored
 
 
 def _load_save(save_meta: dict) -> None:
@@ -133,8 +77,6 @@ def _load_save(save_meta: dict) -> None:
     asyncio.run(new_storyteller.load(save_data, _USER_ID, active_thread_id))
     st.session_state.storyteller = new_storyteller
     st.session_state.thread_id = active_thread_id
-    st.session_state.messages = _messages_from_save(save_data)
-    st.session_state.bootstrapped = True  # skip auto-bootstrap; story already loaded
     st.session_state.pop("failed_turn", None)
     st.session_state.pop("save_warning", None)
     _drop_rewrite_state()
@@ -143,8 +85,6 @@ def _load_save(save_meta: dict) -> None:
 def _new_story() -> None:
     """Start a fresh story on a new thread id."""
     st.session_state.thread_id = str(uuid.uuid4())
-    st.session_state.messages = []
-    st.session_state.bootstrapped = False
     st.session_state.pop("failed_turn", None)
     st.session_state.pop("save_warning", None)
     _drop_rewrite_state()
@@ -174,16 +114,13 @@ def _render_load_section() -> None:
                     st.rerun()
 
 
-def _render_sidebar(story) -> None:
+def _render_sidebar(story, phase: str) -> None:
     with st.sidebar:
         st.title("storyteLLer")
         if st.button("New Story", use_container_width=True):
             _new_story()
             st.rerun()
 
-        config = {"configurable": {"user_id": _USER_ID, "thread_id": _thread_id()}}
-        snap = asyncio.run(st.session_state.storyteller.graph.aget_state(config))
-        phase = (snap.values or {}).get("phase", "world")
         phase_color = {"world": "🌍", "story": "📖"}.get(phase, "•")
         st.markdown(f"**Phase:** {phase_color} `{phase}`")
 
@@ -226,22 +163,17 @@ def _render_sidebar(story) -> None:
 # ── main ──────────────────────────────────────────────────────────────────────
 
 
-def _render_history() -> None:
-    user_ids = _graph_user_message_ids()
-    user_index = 0
+def _render_history(messages: list[dict], pending_prompt: str | None) -> None:
     rewriting_id = st.session_state.get("rewrite_message_id")
-    for msg in st.session_state.messages:
-        message_id = ""
-        if msg.get("role") == "user":
-            message_id = user_ids[user_index] if user_index < len(user_ids) else ""
-            user_index += 1
-            if rewriting_id and message_id == rewriting_id:
-                break
+    for msg in messages:
+        message_id = msg["id"]
+        if rewriting_id and message_id == rewriting_id:
+            break
         with st.chat_message(msg["role"]):
             if msg["role"] == "assistant":
-                _render_assistant_message(msg["content"], msg.get("thinking"))
+                _render_assistant_message(*_parse_response(msg["content"]))
                 continue
-            if msg.get("role") != "user" or not message_id or rewriting_id:
+            if not message_id or rewriting_id:
                 st.markdown(msg["content"])
                 continue
             text_col, rewrite_col = st.columns([15, 1], vertical_alignment="center")
@@ -260,6 +192,15 @@ def _render_history() -> None:
                     st.session_state.rewrite_scroll = True
                     st.rerun()
 
+    if pending_prompt and not rewriting_id:
+        last = messages[-1] if messages else None
+        if not (
+            last
+            and last["role"] == "assistant"
+            and strip_thinking(last["content"]) == pending_prompt
+        ):
+            st.info(pending_prompt)
+
 
 def _submit_turn(user_input: str) -> None:
     with st.spinner("Narrating…"):
@@ -276,13 +217,6 @@ def _submit_turn(user_input: str) -> None:
     else:
         st.session_state.pop("failed_turn", None)
         st.session_state.save_warning = result.get("save_warning")
-        text, thinking = _parse_response(result["text"])
-        st.session_state.messages.extend(
-            [
-                {"role": "user", "content": user_input},
-                {"role": "assistant", "content": text, "thinking": thinking},
-            ]
-        )
     st.rerun()
 
 
@@ -291,10 +225,6 @@ def _commit_rewrite() -> None:
     if not text:
         return
     message_id = st.session_state.rewrite_message_id
-    kept = _messages_before(message_id)
-    if kept is None:
-        st.error("That message is no longer in the story.")
-        return
     try:
         st.session_state.save_warning = asyncio.run(
             st.session_state.storyteller.rewind_to_user_message(_USER_ID, _thread_id(), message_id)
@@ -303,8 +233,6 @@ def _commit_rewrite() -> None:
         st.error("That message is no longer in the story.")
         return
 
-    # Drop the chosen line and everything after it before the new reply exists.
-    st.session_state.messages = kept
     st.session_state.rewrite_clear = True
     _submit_turn(text)
 
@@ -377,22 +305,20 @@ def _render_composer() -> None:
 
 def chat_page() -> None:
     _consume_rewrite_clear()
-    # Show fixed greeting on a fresh session (no LLM call needed).
-    if not st.session_state.bootstrapped:
-        greeting = asyncio.run(st.session_state.storyteller.init(_USER_ID, _thread_id()))
-        if greeting:
-            st.session_state.messages.append(
-                {"role": "assistant", "content": greeting, "thinking": None}
-            )
-        st.session_state.bootstrapped = True
+    storyteller = st.session_state.storyteller
+    thread_id = _thread_id()
+    state = asyncio.run(storyteller.get_state(_USER_ID, thread_id, include_raw_text=True))
+    if state is None:
+        asyncio.run(storyteller.init(_USER_ID, thread_id))
+        state = asyncio.run(storyteller.get_state(_USER_ID, thread_id, include_raw_text=True))
+        assert state is not None
 
-    story = _current_story()
-    _render_sidebar(story)
+    _render_sidebar(coerce_story(state["story"]), state["phase"])
 
     st.header("storyteLLer", divider="gray")
     if warning := st.session_state.get("save_warning"):
         st.warning(warning)
-    _render_history()
+    _render_history(state["messages"], state["pending_prompt"])
     _render_composer()
 
 
