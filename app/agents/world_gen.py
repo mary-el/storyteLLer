@@ -42,12 +42,13 @@ class WorldGenerator:
                 {
                     "messages": self._trimmed_history(state.get("messages", []))
                     + [SystemMessage(content=self.prompts.extraction_instructions)],
-                    "existing": {World.__name__: World().model_dump()},
+                    "existing": {World.__name__: World().model_dump(exclude={"image"})},
                 }
             )
             responses = result.get("responses")
             if responses:
-                return {"generated_world": World.model_validate(responses[0])}
+                world = World.model_validate(responses[0])
+                return {"generated_world": world.model_copy(update={"image": None})}
             logger.warning("World extraction returned no responses")
         except Exception as e:
             logger.error(f"Error extracting world: {e}")

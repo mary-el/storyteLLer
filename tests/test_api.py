@@ -241,8 +241,12 @@ def test_rewind_drops_later_messages_and_keeps_world(client, storyteller):
     story = Story(
         title="Fog",
         summary="The fog lifts.",
-        world=World(name="Ithaca"),
-        characters=[CharacterObject(object_id="hero", character=Character(name="Odysseus"))],
+        world=World(name="Ithaca", image="ithaca.png"),
+        characters=[
+            CharacterObject(
+                object_id="hero", character=Character(name="Odysseus", image="odysseus.png")
+            )
+        ],
         events=[
             StoryEvent(turn=1, event="Set sail."),
             StoryEvent(turn=2, event="Fog rolled in."),
@@ -278,7 +282,9 @@ def test_rewind_drops_later_messages_and_keeps_world(client, storyteller):
     assert state["story"]["summary"] == "A voyage"
     assert state["story"]["events"] == [StoryEvent(turn=1, event="Set sail.").model_dump()]
     assert state["story"]["world"]["name"] == "Ithaca"
+    assert state["story"]["world"]["image"] == "ithaca.png"
     assert state["story"]["characters"][0]["character"]["name"] == "Odysseus"
+    assert state["story"]["characters"][0]["character"]["image"] == "odysseus.png"
     assert state["story"]["turn_summaries"] == [
         {"turn": 1, "summary": "A voyage", "title": "Voyage", "user_message_id": "msg-1"}
     ]
@@ -305,11 +311,13 @@ def test_lock_released_after_turn(app, client, saved_story):
 def saved_cast(storyteller):
     story = Story(
         title="Alpha",
-        world=World(name="Eldoria", description="Old shores"),
+        world=World(name="Eldoria", description="Old shores", image="eldoria.png"),
         summary="A voyage",
         events=[StoryEvent(turn=1, event="Left Troy")],
         characters=[
-            CharacterObject(object_id="hero", character=Character(name="Odysseus")),
+            CharacterObject(
+                object_id="hero", character=Character(name="Odysseus", image="odysseus.png")
+            ),
             CharacterObject(object_id="witch", character=Character(name="Circe")),
         ],
     )
@@ -320,6 +328,15 @@ def saved_cast(storyteller):
 
 def _resume(client, story_id: str) -> str:
     return client.post(f"/saves/{story_id}/resume").json()["thread_id"]
+
+
+def test_resume_includes_image_references(client, saved_cast):
+    resumed = client.post(f"/saves/{saved_cast.story_id}/resume").json()
+    state = client.get(f"/threads/{resumed['thread_id']}/state").json()
+    assert state == resumed["state"]
+    story = state["story"]
+    assert story["world"]["image"] == "eldoria.png"
+    assert story["characters"][0]["character"]["image"] == "odysseus.png"
 
 
 def test_patch_world_replaces_world_and_saves(client, storyteller, saved_cast):
@@ -339,6 +356,7 @@ def test_patch_world_replaces_world_and_saves(client, storyteller, saved_cast):
 
     saved = persistence.load_story(storyteller.saves_dir / f"{saved_cast.story_id}.json")
     assert saved["story"]["world"]["name"] == "New Eldoria"
+    assert saved["story"]["world"]["image"] == "eldoria.png"
     assert saved["story"]["world_locked_fields"] == ["name"]
 
 
@@ -346,7 +364,7 @@ def test_patch_character_replaces_one_character(client, saved_cast):
     thread_id = _resume(client, saved_cast.story_id)
     resp = client.patch(
         f"/threads/{thread_id}/characters/hero",
-        json={"character": {"name": "Ulysses"}, "locked_fields": ["name"]},
+        json={"character": {"name": "Ulysses", "image": "other.png"}, "locked_fields": ["name"]},
     )
     assert resp.status_code == 200
     story = resp.json()["story"]
@@ -354,6 +372,7 @@ def test_patch_character_replaces_one_character(client, saved_cast):
     assert hero["object_id"] == "hero"
     assert hero["character"]["name"] == "Ulysses"
     assert hero["character"]["appearance"] == "Unknown"
+    assert hero["character"]["image"] == "odysseus.png"
     assert hero["locked_fields"] == ["name"]
     assert witch["character"]["name"] == "Circe"
     assert story["world"]["name"] == "Eldoria"
@@ -427,15 +446,16 @@ def test_patch_empty_body_422(client, saved_cast):
     assert client.patch(f"/threads/{thread_id}/characters/hero", json={}).status_code == 422
 
 
-def test_patch_unknown_lock_field_422(client, saved_cast):
+@pytest.mark.parametrize("field", ["not_a_field", "image"])
+def test_patch_non_lockable_field_422(client, saved_cast, field):
     thread_id = _resume(client, saved_cast.story_id)
     world = client.patch(
         f"/threads/{thread_id}/world",
-        json={"world": {"name": "Eldoria"}, "world_locked_fields": ["not_a_field"]},
+        json={"world": {"name": "Eldoria"}, "world_locked_fields": [field]},
     )
     character = client.patch(
         f"/threads/{thread_id}/characters/hero",
-        json={"character": {"name": "Odysseus"}, "locked_fields": ["not_a_field"]},
+        json={"character": {"name": "Odysseus"}, "locked_fields": [field]},
     )
     assert world.status_code == 422
     assert character.status_code == 422
@@ -456,7 +476,7 @@ def test_post_character_appends_and_saves(client, storyteller, saved_cast):
     thread_id = _resume(client, saved_cast.story_id)
     resp = client.post(
         f"/threads/{thread_id}/characters",
-        json={"character": {"name": "Penelope"}, "locked_fields": ["name"]},
+        json={"character": {"name": "Penelope", "image": "other.png"}, "locked_fields": ["name"]},
     )
     assert resp.status_code == 201
     story = resp.json()["story"]
@@ -466,6 +486,7 @@ def test_post_character_appends_and_saves(client, storyteller, saved_cast):
     assert added["object_id"] not in {"hero", "witch"}
     assert added["character"]["name"] == "Penelope"
     assert added["character"]["appearance"] == "Unknown"
+    assert added["character"]["image"] is None
     assert added["locked_fields"] == ["name"]
     assert story["world"]["name"] == "Eldoria"
     assert story["summary"] == "A voyage"

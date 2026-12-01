@@ -37,8 +37,8 @@ def _load(storyteller: Storyteller, story: Story) -> None:
 
 def _story() -> Story:
     return Story(
-        world=World(name="Ithaca"),
-        characters=[CharacterObject(character=Character(name="Odysseus"))],
+        world=World(name="Ithaca", image="ithaca.png"),
+        characters=[CharacterObject(character=Character(name="Odysseus", image="odysseus.png"))],
     )
 
 
@@ -57,6 +57,7 @@ def test_edit_and_lock_world_field(storyteller):
     _load(storyteller, _story())
     at = _app(storyteller).run()
     assert not at.exception
+    assert "Image" not in [field.label for field in at.text_area]
 
     at.text_input[0].set_value("New Ithaca")
     at.checkbox[0].check()
@@ -65,6 +66,7 @@ def test_edit_and_lock_world_field(storyteller):
 
     story = _current(storyteller)
     assert story.world.name == "New Ithaca"
+    assert story.world.image == "ithaca.png"
     assert story.world_locked_fields == ["name"]
     assert story.characters[0].character.name == "Odysseus"
 
@@ -106,6 +108,7 @@ def test_edit_character(storyteller):
 
     story = _current(storyteller)
     assert story.characters[0].character.name == "Ulysses"
+    assert story.characters[0].character.image == "odysseus.png"
     assert story.world.name == "Ithaca"
 
 

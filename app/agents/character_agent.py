@@ -84,7 +84,8 @@ class CharacterAgent:
 
         for command in commands:
             existing = [
-                (c.object_id, "Character", c.character.model_dump()) for c in current.characters
+                (c.object_id, "Character", c.character.model_dump(exclude={"image"}))
+                for c in current.characters
             ]
             messages = context_messages + [
                 SystemMessage(content=self.instructions.format(instruction=command))

@@ -129,7 +129,7 @@ def _render_sidebar(story, phase: str) -> None:
         if story and story.world:
             st.markdown(f"**World:** {story.world.name}")
             with st.expander("World details"):
-                st.json(story.world.model_dump(), expanded=False)
+                st.json(story.world.model_dump(exclude={"image"}), expanded=False)
         else:
             st.caption("No world yet.")
 
@@ -139,7 +139,7 @@ def _render_sidebar(story, phase: str) -> None:
             st.markdown(f"**Characters** ({len(story.characters)})")
             for co in story.characters:
                 with st.expander(co.character.name):
-                    st.json(co.character.model_dump(), expanded=False)
+                    st.json(co.character.model_dump(exclude={"image"}), expanded=False)
         else:
             st.caption("No characters yet.")
 

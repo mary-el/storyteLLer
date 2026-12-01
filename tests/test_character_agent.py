@@ -64,7 +64,9 @@ def _run(coro):
 class TestCharacterAgentRun:
     def test_update_patches_existing_character_by_id(self):
         agent = _make_agent()
-        story = _story_with("Odysseus")
+        story = Story(
+            characters=[CharacterObject(character=Character(name="Odysseus", image="odysseus.png"))]
+        )
         existing_id = story.characters[0].object_id
         patched = Character(name="Odysseus", inventory="A bow")
         agent.extractor = _QueuedExtractor(
@@ -81,6 +83,8 @@ class TestCharacterAgentRun:
         assert len(updated_story.characters) == 1
         assert updated_story.characters[0].object_id == existing_id
         assert updated_story.characters[0].character.inventory == "A bow"
+        assert updated_story.characters[0].character.image == "odysseus.png"
+        assert "image" not in agent.extractor.calls[0]["existing"][0][2]
 
     def test_update_keeps_locked_fields(self):
         agent = _make_agent()

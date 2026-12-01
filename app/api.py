@@ -73,14 +73,14 @@ class ResumedThread(BaseModel):
 
 
 def _known_lock_fields(names: list[str], model: type[BaseModel]) -> list[str]:
-    unknown = [name for name in names if name not in model.model_fields]
+    unknown = [name for name in names if name == "image" or name not in model.model_fields]
     if unknown:
         raise ValueError(f"Unknown lock fields: {', '.join(unknown)}")
     return names
 
 
 class WorldUpdate(BaseModel):
-    """Full world replacement, matching the editor's Save world action."""
+    """World text and lock replacement, matching the editor's Save world action."""
 
     world: World
     world_locked_fields: list[str] = []
@@ -92,7 +92,7 @@ class WorldUpdate(BaseModel):
 
 
 class CharacterUpdate(BaseModel):
-    """Full character replacement, matching the editor's Save character action."""
+    """Character text and lock replacement, matching the editor's Save character action."""
 
     character: Character
     locked_fields: list[str] = []
@@ -271,8 +271,10 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         x_user_id: UserIdHeader = "1",
     ) -> dict:
         async with editable_story(st, x_user_id, thread_id) as story:
+            assert story.world is not None
+            world = body.world.model_copy(update={"image": story.world.image})
             updated = story.model_copy(
-                update={"world": body.world, "world_locked_fields": body.world_locked_fields}
+                update={"world": world, "world_locked_fields": body.world_locked_fields}
             )
             warning = await st.update_story(updated, x_user_id, thread_id)
             return await require_state(st, x_user_id, thread_id, save_warning=warning)

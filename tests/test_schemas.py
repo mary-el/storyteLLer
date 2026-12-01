@@ -69,6 +69,15 @@ class TestModels:
         assert story.world_locked_fields == []
         assert story.characters[0].locked_fields == []
 
+    def test_old_save_without_images_defaults_to_none(self):
+        story = Story.model_validate({"world": {}, "characters": [{"character": {}}]})
+        assert story.world.image is None
+        assert story.characters[0].character.image is None
+
+    @pytest.mark.parametrize("model", [World, Character])
+    def test_image_is_omitted_from_tool_schema(self, model):
+        assert "image" not in model.model_json_schema()["properties"]
+
     def test_locks_round_trip(self):
         story = Story(
             world=World(name="W"),

@@ -3,6 +3,7 @@ from typing import Annotated, Any, Literal, NotRequired, Optional, TypeVar
 
 from langgraph.graph import MessagesState
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 
 
 class BaseObject(BaseModel):
@@ -21,6 +22,7 @@ class Character(BaseModel):
     inventory: str = Field("Empty", description="The inventory of the character")
     relationships: str = Field("Unknown", description="The relationships of the character")
     state: str = Field("Unknown", description="Current state of the character")
+    image: SkipJsonSchema[str | None] = None
 
 
 class World(BaseModel):
@@ -33,6 +35,7 @@ class World(BaseModel):
     technology: str = Field("Unknown", description="The technology of the world")
     politics: str = Field("Unknown", description="The politics of the world")
     economy: str = Field("Unknown", description="The economy of the world")
+    image: SkipJsonSchema[str | None] = None
 
 
 class CharacterObject(BaseObject):
@@ -82,7 +85,7 @@ class Story(BaseModel):
     ) -> "Story":
         """Return a copy with a new character appended. A new id is always assigned."""
         added = CharacterObject(
-            character=character if character is not None else Character(),
+            character=character.model_copy(update={"image": None}) if character else Character(),
             locked_fields=list(locked_fields or []),
         )
         return self.model_copy(update={"characters": [*self.characters, added]})
@@ -93,12 +96,13 @@ class Story(BaseModel):
         character: Character,
         locked_fields: Optional[list[str]] = None,
     ) -> "Story":
-        """Return a copy with that character and its locks replaced. Order is kept."""
-        if not any(existing.object_id == object_id for existing in self.characters):
+        """Replace a character's text and locks, preserving its image and position."""
+        current = next((entry for entry in self.characters if entry.object_id == object_id), None)
+        if current is None:
             raise KeyError(object_id)
         replacement = CharacterObject(
             object_id=object_id,
-            character=character,
+            character=character.model_copy(update={"image": current.character.image}),
             locked_fields=list(locked_fields or []),
         )
         return self.model_copy(

@@ -38,10 +38,12 @@ def _save(story: Story, success_message: str) -> None:
 def _model_fields(
     model: BaseModel, locked: list[str], prefix: str, disabled: bool
 ) -> tuple[dict, list[str]]:
-    """Render one text field + lock checkbox per model field; return (values, locked)."""
+    """Render an input and lock checkbox for each editable text field."""
     values: dict = {}
     new_locked: list[str] = []
     for name, info in type(model).model_fields.items():
+        if name == "image":
+            continue
         current = getattr(model, name)
         is_locked = name in locked
         # Keys include the current value so widgets refresh when the narrator changes it.
@@ -66,12 +68,15 @@ def _model_fields(
 
 
 def _render_world(story: Story, disabled: bool) -> None:
-    st.subheader(f"World: {story.world.name}")
+    world = story.world
+    assert world is not None
+    st.subheader(f"World: {world.name}")
     with st.form("world_form", border=True):
-        values, locked = _model_fields(story.world, story.world_locked_fields, "world", disabled)
+        values, locked = _model_fields(world, story.world_locked_fields, "world", disabled)
         if st.form_submit_button("Save world", disabled=disabled, type="primary"):
+            edited = World(**values, image=world.image)
             _save(
-                story.model_copy(update={"world": World(**values), "world_locked_fields": locked}),
+                story.model_copy(update={"world": edited, "world_locked_fields": locked}),
                 "World saved",
             )
 

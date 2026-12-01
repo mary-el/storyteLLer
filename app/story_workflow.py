@@ -89,11 +89,9 @@ def finalize_world_node(state: StorytellerState) -> StorytellerState:
     if world is None:
         raise RuntimeError("World wizard finished without an extracted world")
     story = state.get("story") or Story()
-    world_event = WorldObject(world=world)
+    world_event = WorldObject(world=world).model_dump_json(exclude={"world": {"image"}})
     return {
-        "messages": [
-            SystemMessage(content=f"SYSTEM_EVENT: OBJECT_CREATED: {world_event.model_dump_json()}")
-        ],
+        "messages": [SystemMessage(content=f"SYSTEM_EVENT: OBJECT_CREATED: {world_event}")],
         "generated_world": None,
         "world_status": None,
         "story": story.model_copy(update={"world": world}),
@@ -150,11 +148,12 @@ class _StoryNodes:
 
     def _get_story_context(self, story: Story) -> str:
         characters = "\n".join(
-            f"Character ({character.object_id}):\n{character.model_dump_json(indent=2)}"
+            f"Character ({character.object_id}):\n"
+            f"{character.model_dump_json(indent=2, exclude={'character': {'image'}})}"
             for character in story.characters
         )
         return self.config.story_narrator.system_prompt.format(
-            world=story.world.model_dump_json(indent=2),
+            world=story.world.model_dump_json(indent=2, exclude={"image"}),
             story_summary=story.summary,
             characters=characters,
             events=self._format_previous_events(story),

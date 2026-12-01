@@ -2,7 +2,7 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from app import persistence
@@ -11,7 +11,7 @@ from app.agents.world_gen import WorldGenerator
 from app.config import load_app_config
 from app.graph import Storyteller
 from app.main import interactive_conversation, process_single_message
-from app.state.schemas import Character, Story, World
+from app.state.schemas import Character, CharacterObject, Story, World
 from app.utils import STRUCTURED_OUTPUT_ERROR, EventResponse, StoryResponse
 
 
@@ -20,16 +20,20 @@ def test_world_wizard_resumes_and_enters_story_play(monkeypatch, tmp_path, openi
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     world_replies = iter(["<think>Drafting.</think>A misty island takes shape.", "done"])
     fail_next = opening_fails
+    extraction_seeds = []
+    narrator_context = []
 
     async def describe_world(self, messages):
         return AIMessage(content=next(world_replies))
 
     class WorldExtractor:
         async def ainvoke(self, request):
-            return {"responses": [World(name="Misty Island")]}
+            extraction_seeds.append(request["existing"]["World"])
+            return {"responses": [World(name="Misty Island", image="suggested.png")]}
 
     async def narrate(llm, schema, messages):
         nonlocal fail_next
+        narrator_context.extend(m.content for m in messages if isinstance(m, SystemMessage))
         if fail_next:
             fail_next = False
             raise RuntimeError("provider unavailable")
@@ -72,6 +76,11 @@ def test_world_wizard_resumes_and_enters_story_play(monkeypatch, tmp_path, openi
     assert state["awaiting_feedback"] is False
     assert state["pending_prompt"] is None
     assert state["story"]["world"]["name"] == "Misty Island"
+    assert state["story"]["world"]["image"] is None
+    (extraction_seed,) = extraction_seeds
+    assert "image" not in extraction_seed
+    assert any("SYSTEM_EVENT: OBJECT_CREATED" in prompt for prompt in narrator_context)
+    assert all('"image"' not in prompt for prompt in narrator_context)
     assert state["turn"] == 2
     assert [message["content"] for message in state["messages"] if message["role"] == "user"] == [
         "A misty island",
@@ -217,9 +226,11 @@ def test_cli_prints_reply_and_save_warning(capsys):
 
 def test_character_and_archive_branches_finalize_once(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    narrator_context = []
 
     async def narrate_or_archive(llm, schema, messages):
         if schema is StoryResponse:
+            narrator_context.append(messages[0].content)
             return StoryResponse(
                 response="Ada guides you to shore.",
                 character_commands=["Introduce Ada, the guide"],
@@ -235,7 +246,10 @@ def test_character_and_archive_branches_finalize_once(monkeypatch, tmp_path):
     monkeypatch.setattr(CharacterAgent, "_extract_one", extract_character)
     config = load_app_config().model_copy(update={"saves_dir": str(tmp_path)})
     storyteller = Storyteller(config=config)
-    story = Story(world=World(name="The Isles"))
+    story = Story(
+        world=World(name="The Isles", image="isles.png"),
+        characters=[CharacterObject(character=Character(name="Mira", image="mira.png"))],
+    )
 
     async def play():
         save = {"story": story.model_dump(mode="json"), "phase": "story"}
@@ -251,11 +265,14 @@ def test_character_and_archive_branches_finalize_once(monkeypatch, tmp_path):
     assert sorted(nodes[1:-1]) == ["archive", "character_agent"]
     assert nodes[-1] == "finalize_turn"
     assert updates[-1]["text"] == "Ada guides you to shore."
+    (prompt,) = narrator_context
+    assert "The Isles" in prompt and "Mira" in prompt
+    assert '"image"' not in prompt
 
     saved = persistence.load_story(tmp_path / f"{story.story_id}.json")
     assert saved["thread_id"] == "voyage"
     assert saved["story"] == state["story"]
-    assert [entry["character"]["name"] for entry in saved["story"]["characters"]] == ["Ada"]
+    assert [entry["character"]["name"] for entry in saved["story"]["characters"]] == ["Mira", "Ada"]
     assert saved["story"]["events"] == [{"turn": 1, "event": "Reached land."}]
     assert saved["story"]["turn_summaries"] == [
         {
