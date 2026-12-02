@@ -1,9 +1,13 @@
 import asyncio
 import json
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage
+from PIL import Image
 
 from app import persistence
 from app.api import create_app
@@ -337,6 +341,136 @@ def test_resume_includes_image_references(client, saved_cast):
     story = state["story"]
     assert story["world"]["image"] == "eldoria.png"
     assert story["characters"][0]["character"]["image"] == "odysseus.png"
+
+
+def _image_bytes(image_format="PNG", color="red", *, size=(2, 2), mode="RGB"):
+    with BytesIO() as output:
+        with Image.new(mode, size, color) as image:
+            image.save(output, format=image_format)
+        return output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("target", "image_format", "extension"),
+    [("world", "PNG", "png"), ("characters/hero", "WEBP", "webp"), ("world", "JPEG", "jpg")],
+)
+def test_put_image_replaces_attachment_and_survives_resume(
+    client, storyteller, saved_cast, target, image_format, extension
+):
+    thread_id = _resume(client, saved_cast.story_id)
+    url = f"/threads/{thread_id}/{target}/image"
+    folder = storyteller.saves_dir / f"{saved_cast.story_id}.images"
+    original_state = client.get(f"/threads/{thread_id}/state").json()["story"]
+
+    for color in ("red", "blue"):
+        data = _image_bytes(image_format, color)
+        filename = f"{sha256(data).hexdigest()}.{extension}"
+        response = client.put(url, files={"file": ("../untrusted.gif", data, "image/gif")})
+        assert response.status_code == 200
+        assert "save_warning" not in response.json()
+        assert (folder / filename).read_bytes() == data
+        if target == "world":
+            original_state["world"]["image"] = filename
+        else:
+            original_state["characters"][0]["character"]["image"] = filename
+        assert response.json()["story"] == original_state
+
+    resumed = client.post(f"/saves/{saved_cast.story_id}/resume")
+    assert resumed.json()["state"]["story"] == original_state
+    assert len(list(folder.iterdir())) == 2
+
+
+def _animated_png():
+    with Image.new("1", (2, 2)) as first, Image.new("1", (2, 2), 1) as second, BytesIO() as output:
+        first.save(output, format="PNG", save_all=True, append_images=[second])
+        return output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("file_contents", "status"),
+    [
+        pytest.param(lambda: [b"not an image"], 422, id="invalid"),
+        pytest.param(lambda: [_image_bytes()[:40]], 422, id="truncated"),
+        pytest.param(lambda: [bytes(10 * 1024 * 1024 + 1)], 413, id="oversized-file"),
+        pytest.param(lambda: [bytes(11 * 1024 * 1024)], 413, id="oversized-request"),
+        pytest.param(
+            lambda: [_image_bytes(size=(5000, 4001), mode="1", color=0)], 422, id="pixel-limit"
+        ),
+        pytest.param(lambda: [_animated_png()], 422, id="animated"),
+        pytest.param(lambda: [_image_bytes()] * 2, 422, id="duplicate-part"),
+    ],
+)
+def test_put_invalid_image_leaves_attachment_untouched(
+    client, storyteller, saved_cast, file_contents, status
+):
+    thread_id = _resume(client, saved_cast.story_id)
+    files = [("file", ("world.png", content, "image/png")) for content in file_contents()]
+
+    response = client.put(f"/threads/{thread_id}/world/image", files=files)
+
+    assert response.status_code == status
+    state = client.get(f"/threads/{thread_id}/state").json()
+    assert state["story"]["world"]["image"] == "eldoria.png"
+    assert not (storyteller.saves_dir / f"{saved_cast.story_id}.images").exists()
+
+
+def test_put_image_with_unavailable_target_or_edit_lock(app, client, storyteller, saved_cast):
+    thread_id = _resume(client, saved_cast.story_id)
+    base = f"/threads/{thread_id}"
+    files = {"file": ("world.png", _image_bytes(), "image/png")}
+    assert client.put(f"{base}/world/image").status_code == 422
+    assert client.put("/threads/missing/world/image", files=files).status_code == 404
+    assert client.put(f"{base}/characters/missing/image", files=files).status_code == 404
+    lock = asyncio.Lock()
+    asyncio.run(lock.acquire())
+    app.state.thread_locks[thread_id] = lock
+    assert client.put(f"{base}/world/image", files=files).status_code == 409
+    lock.release()
+    storyteller.saves_dir = None
+    assert client.put(f"{base}/world/image", files=files).status_code == 409
+
+
+def test_put_image_write_failure_preserves_reference(client, storyteller, saved_cast, monkeypatch):
+    thread_id = _resume(client, saved_cast.story_id)
+
+    def fail_replace(*args, **kwargs):
+        raise OSError("disk unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_replace)
+        response = client.put(
+            f"/threads/{thread_id}/world/image",
+            files={"file": ("world.png", _image_bytes(), "image/png")},
+        )
+
+    assert response.status_code == 500
+    state = client.get(f"/threads/{thread_id}/state").json()
+    assert state["story"]["world"]["image"] == "eldoria.png"
+    folder = storyteller.saves_dir / f"{saved_cast.story_id}.images"
+    assert list(folder.iterdir()) == []
+
+
+def test_put_image_retries_after_autosave_failure(client, storyteller, saved_cast, monkeypatch):
+    thread_id = _resume(client, saved_cast.story_id)
+    url = f"/threads/{thread_id}/world/image"
+    files = {"file": ("world.png", _image_bytes(), "image/png")}
+
+    def fail_save(*args, **kwargs):
+        raise OSError("disk unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(persistence, "save_story", fail_save)
+        result = client.put(url, files=files).json()
+
+    assert result["save_warning"]
+    folder = storyteller.saves_dir / f"{saved_cast.story_id}.images"
+    assert (folder / result["story"]["world"]["image"]).exists()
+    retry = client.put(url, files=files)
+    assert retry.status_code == 200
+    assert "save_warning" not in retry.json()
+    assert len(list(folder.iterdir())) == 1
+    saved = persistence.load_story(storyteller.saves_dir / f"{saved_cast.story_id}.json")
+    assert saved["story"]["world"]["image"] == result["story"]["world"]["image"]
 
 
 def test_patch_world_replaces_world_and_saves(client, storyteller, saved_cast):

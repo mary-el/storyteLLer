@@ -10,21 +10,40 @@ import json
 import os
 import uuid
 from contextlib import asynccontextmanager
-from typing import Annotated, Any, AsyncIterator, Optional
+from typing import Annotated, Any, AsyncGenerator, AsyncIterator, Optional
 
 import dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
+from python_multipart.exceptions import MultipartParseError
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
-from app import persistence
+from app import images, persistence
 from app.graph import Storyteller
 from app.state.schemas import Character, World, coerce_story
+from app.utils import logger
 
 dotenv.load_dotenv()
 
 _DEFAULT_CORS_ORIGINS = "http://localhost:5173"
+_MAX_IMAGE_REQUEST_BYTES = images.MAX_IMAGE_BYTES + 64 * 1024
+_IMAGE_UPLOAD_SCHEMA = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": {"file": {"type": "string", "format": "binary"}},
+                }
+            }
+        },
+    }
+}
 
 
 class ThreadCreated(BaseModel):
@@ -127,6 +146,42 @@ def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+async def _read_image_upload(request: Request) -> bytes:
+    invalid_form = "Send one image in the multipart file field."
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "multipart/form-data":
+        raise HTTPException(status_code=422, detail=invalid_form)
+
+    async def bounded_stream() -> AsyncGenerator[bytes, None]:
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > _MAX_IMAGE_REQUEST_BYTES:
+                raise HTTPException(status_code=413, detail="Image upload exceeds 10 MiB.")
+            yield chunk
+
+    # Bound the stream before multipart parsing can spool it to disk.
+    try:
+        form = await MultiPartParser(
+            request.headers, bounded_stream(), max_files=1, max_fields=0
+        ).parse()
+    except (MultiPartException, MultipartParseError):
+        raise HTTPException(status_code=422, detail=invalid_form) from None
+    try:
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise HTTPException(status_code=422, detail=invalid_form)
+        data = await file.read(images.MAX_IMAGE_BYTES + 1)
+        if len(data) > images.MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="Image upload exceeds 10 MiB.")
+        return data
+    finally:
+        await form.close()
+
+
+ImageUpload = Annotated[bytes, Depends(_read_image_upload)]
+
+
 def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -159,7 +214,7 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
 
     @asynccontextmanager
     async def editable_story(st: Storyteller, user_id: str, thread_id: str):
-        """Hold the turn lock and yield the current story when manual edits are allowed."""
+        """Yield a detached story from the serialized state while holding the turn lock."""
         await require_state(st, user_id, thread_id)
         lock = thread_lock(thread_id)
         if lock.locked():
@@ -178,6 +233,43 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
                     detail="No world yet. Create one in Chat first.",
                 )
             yield story
+
+    async def attach_image(
+        st: Storyteller,
+        user_id: str,
+        thread_id: str,
+        data: bytes,
+        object_id: str | None = None,
+    ) -> dict:
+        async with editable_story(st, user_id, thread_id) as story:
+            target: World | Character | None = story.world
+            if object_id is not None:
+                target = next(
+                    (entry.character for entry in story.characters if entry.object_id == object_id),
+                    None,
+                )
+                if target is None:
+                    raise HTTPException(
+                        status_code=404, detail=f"Character '{object_id}' not found"
+                    )
+            assert target is not None
+            if st.saves_dir is None:
+                raise HTTPException(
+                    status_code=409, detail="Image uploads require a save directory."
+                )
+            try:
+                filename = await asyncio.to_thread(
+                    images.save_image, st.saves_dir, story.story_id, data
+                )
+            except images.InvalidImage as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            except OSError as exc:
+                logger.error(f"Could not save story image: {exc}")
+                raise HTTPException(status_code=500, detail="Could not save image.") from None
+
+            target.image = filename
+            warning = await st.update_story(story, user_id, thread_id)
+            return await require_state(st, user_id, thread_id, save_warning=warning)
 
     @app.get("/", include_in_schema=False)
     async def root() -> RedirectResponse:
@@ -338,6 +430,32 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
                 ) from None
             warning = await st.update_story(updated, x_user_id, thread_id)
             return await require_state(st, x_user_id, thread_id, save_warning=warning)
+
+    @app.put(
+        "/threads/{thread_id}/world/image",
+        response_model=UpdatedThreadState,
+        response_model_exclude_unset=True,
+        openapi_extra=_IMAGE_UPLOAD_SCHEMA,
+    )
+    async def upload_world_image(
+        thread_id: str, file: ImageUpload, st: StorytellerDep, x_user_id: UserIdHeader = "1"
+    ) -> dict:
+        return await attach_image(st, x_user_id, thread_id, file)
+
+    @app.put(
+        "/threads/{thread_id}/characters/{object_id}/image",
+        response_model=UpdatedThreadState,
+        response_model_exclude_unset=True,
+        openapi_extra=_IMAGE_UPLOAD_SCHEMA,
+    )
+    async def upload_character_image(
+        thread_id: str,
+        object_id: str,
+        file: ImageUpload,
+        st: StorytellerDep,
+        x_user_id: UserIdHeader = "1",
+    ) -> dict:
+        return await attach_image(st, x_user_id, thread_id, file, object_id)
 
     @app.get("/saves", response_model=list[SaveInfo])
     async def list_saves(st: StorytellerDep) -> list[dict]:
