@@ -88,10 +88,10 @@ A FastAPI wrapper around `Storyteller.init` / `tell` / `load` / `update_story`. 
 | `GET` | `/threads/{thread_id}/state` | Phase, turn, story, pending prompt, chat history (each message includes `id`) |
 | `POST` | `/threads/{thread_id}/rewind` | Drop a user message and everything after it; body `{"user_message_id": "..."}`; returns the truncated thread state and does not narrate |
 | `PATCH` | `/threads/{thread_id}/world` | Replace the world and its locked fields |
-| `PUT` | `/threads/{thread_id}/world/image` | Upload or replace the world image |
+| `PUT`, `GET`, `DELETE` | `/threads/{thread_id}/world/image` | Upload, fetch, or clear the world image |
 | `POST` | `/threads/{thread_id}/characters` | Append a character; the server assigns `object_id` |
 | `PATCH` | `/threads/{thread_id}/characters/{object_id}` | Replace one character and its locked fields |
-| `PUT` | `/threads/{thread_id}/characters/{object_id}/image` | Upload or replace a character image |
+| `PUT`, `GET`, `DELETE` | `/threads/{thread_id}/characters/{object_id}/image` | Upload, fetch, or clear a character image |
 | `DELETE` | `/threads/{thread_id}/characters/{object_id}` | Remove one character |
 | `GET` | `/saves` | List saved stories, newest first |
 | `POST` | `/saves/{story_id}/resume` | Load a save into a new thread |
@@ -109,6 +109,8 @@ Thread state includes the active wizard transcript while world setup is paused. 
 World and character patches replace the editable text fields (omitted fields use schema defaults) and write the save file. The optional `image` filename in story state is preserved by text edits.
 
 Image uploads take a single multipart `file` and return the updated thread state. They accept still PNG, JPEG, and WebP files up to 10 MiB and 20 megapixels. Files go in `<saves_dir>/<story_id>.images/` under content-based filenames, and replacing an attachment keeps the previous file. Copy the image folder with the JSON file when moving a story.
+
+Fetching an image returns its bytes with the matching image media type, or `404` if the attachment is unavailable. Clearing an image sets the reference to `null`, keeps the file on disk, and returns the updated thread state. Repeated clears succeed.
 
 Creating a character appends one with a server-assigned id. An empty body uses schema defaults. Deleting a character removes that id and keeps the rest of the cast in order. These edits return `409` while a turn is running or the world wizard is waiting for feedback, `404` when the thread has no world yet (or the character id is unknown), and `422` for an invalid lock field.
 

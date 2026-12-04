@@ -1,7 +1,8 @@
-"""Validate and store image attachments beside story saves."""
+"""Manage image attachments beside story saves."""
 
 from __future__ import annotations
 
+import re
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -13,6 +14,7 @@ from PIL import Image
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _MAX_PIXELS = 20_000_000
 _IMAGE_EXTENSIONS = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}
+_IMAGE_MEDIA_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
 
 
 class InvalidImage(ValueError):
@@ -73,3 +75,19 @@ def save_image(saves_dir: Path, story_id: str, data: bytes) -> str:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
     return filename
+
+
+def find_image(saves_dir: Path, story_id: str, filename: str) -> tuple[Path, str] | None:
+    """Resolve an attachment stored under its generated filename."""
+    digest, _, extension = filename.rpartition(".")
+    media_type = _IMAGE_MEDIA_TYPES.get(extension)
+    if media_type is None or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return None
+
+    try:
+        path = _image_folder(saves_dir, story_id) / filename
+        if path.resolve() == path and path.is_file():
+            return path, media_type
+    except (OSError, RuntimeError):
+        return None
+    return None

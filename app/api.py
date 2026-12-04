@@ -15,7 +15,7 @@ from typing import Annotated, Any, AsyncGenerator, AsyncIterator, Optional
 import dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from python_multipart.exceptions import MultipartParseError
 from starlette.datastructures import UploadFile
@@ -23,7 +23,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app import images, persistence
 from app.graph import Storyteller
-from app.state.schemas import Character, World, coerce_story
+from app.state.schemas import Character, Story, World, coerce_story
 from app.utils import logger
 
 dotenv.load_dotenv()
@@ -182,6 +182,23 @@ async def _read_image_upload(request: Request) -> bytes:
 ImageUpload = Annotated[bytes, Depends(_read_image_upload)]
 
 
+def _story_with_world(state: dict) -> Story:
+    story = coerce_story(state["story"])
+    if story is None or story.world is None:
+        raise HTTPException(status_code=404, detail="No world yet. Create one in Chat first.")
+    return story
+
+
+def _image_target(story: Story, object_id: str | None) -> World | Character:
+    if object_id is None:
+        assert story.world is not None
+        return story.world
+    for entry in story.characters:
+        if entry.object_id == object_id:
+            return entry.character
+    raise HTTPException(status_code=404, detail=f"Character '{object_id}' not found")
+
+
 def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -226,13 +243,7 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
                     status_code=409,
                     detail="Finish the current step in Chat before editing.",
                 )
-            story = coerce_story(state["story"])
-            if story is None or story.world is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail="No world yet. Create one in Chat first.",
-                )
-            yield story
+            yield _story_with_world(state)
 
     async def attach_image(
         st: Storyteller,
@@ -242,17 +253,7 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         object_id: str | None = None,
     ) -> dict:
         async with editable_story(st, user_id, thread_id) as story:
-            target: World | Character | None = story.world
-            if object_id is not None:
-                target = next(
-                    (entry.character for entry in story.characters if entry.object_id == object_id),
-                    None,
-                )
-                if target is None:
-                    raise HTTPException(
-                        status_code=404, detail=f"Character '{object_id}' not found"
-                    )
-            assert target is not None
+            target = _image_target(story, object_id)
             if st.saves_dir is None:
                 raise HTTPException(
                     status_code=409, detail="Image uploads require a save directory."
@@ -268,6 +269,30 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
                 raise HTTPException(status_code=500, detail="Could not save image.") from None
 
             target.image = filename
+            warning = await st.update_story(story, user_id, thread_id)
+            return await require_state(st, user_id, thread_id, save_warning=warning)
+
+    async def read_image(
+        st: Storyteller, user_id: str, thread_id: str, object_id: str | None = None
+    ) -> FileResponse:
+        story = _story_with_world(await require_state(st, user_id, thread_id))
+        filename = _image_target(story, object_id).image
+        if filename is not None and st.saves_dir is not None:
+            asset = await asyncio.to_thread(
+                images.find_image, st.saves_dir, story.story_id, filename
+            )
+            if asset is not None:
+                path, media_type = asset
+                return FileResponse(
+                    path, media_type=media_type, headers={"Cache-Control": "no-store"}
+                )
+        raise HTTPException(status_code=404, detail="Image not found.")
+
+    async def clear_image(
+        st: Storyteller, user_id: str, thread_id: str, object_id: str | None = None
+    ) -> dict:
+        async with editable_story(st, user_id, thread_id) as story:
+            _image_target(story, object_id).image = None
             warning = await st.update_story(story, user_id, thread_id)
             return await require_state(st, user_id, thread_id, save_warning=warning)
 
@@ -456,6 +481,38 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         x_user_id: UserIdHeader = "1",
     ) -> dict:
         return await attach_image(st, x_user_id, thread_id, file, object_id)
+
+    @app.get("/threads/{thread_id}/world/image", response_class=FileResponse)
+    async def read_world_image(
+        thread_id: str, st: StorytellerDep, x_user_id: UserIdHeader = "1"
+    ) -> FileResponse:
+        return await read_image(st, x_user_id, thread_id)
+
+    @app.get("/threads/{thread_id}/characters/{object_id}/image", response_class=FileResponse)
+    async def read_character_image(
+        thread_id: str, object_id: str, st: StorytellerDep, x_user_id: UserIdHeader = "1"
+    ) -> FileResponse:
+        return await read_image(st, x_user_id, thread_id, object_id)
+
+    @app.delete(
+        "/threads/{thread_id}/world/image",
+        response_model=UpdatedThreadState,
+        response_model_exclude_unset=True,
+    )
+    async def clear_world_image(
+        thread_id: str, st: StorytellerDep, x_user_id: UserIdHeader = "1"
+    ) -> dict:
+        return await clear_image(st, x_user_id, thread_id)
+
+    @app.delete(
+        "/threads/{thread_id}/characters/{object_id}/image",
+        response_model=UpdatedThreadState,
+        response_model_exclude_unset=True,
+    )
+    async def clear_character_image(
+        thread_id: str, object_id: str, st: StorytellerDep, x_user_id: UserIdHeader = "1"
+    ) -> dict:
+        return await clear_image(st, x_user_id, thread_id, object_id)
 
     @app.get("/saves", response_model=list[SaveInfo])
     async def list_saves(st: StorytellerDep) -> list[dict]:

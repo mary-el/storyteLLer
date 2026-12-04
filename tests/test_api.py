@@ -351,11 +351,15 @@ def _image_bytes(image_format="PNG", color="red", *, size=(2, 2), mode="RGB"):
 
 
 @pytest.mark.parametrize(
-    ("target", "image_format", "extension"),
-    [("world", "PNG", "png"), ("characters/hero", "WEBP", "webp"), ("world", "JPEG", "jpg")],
+    ("target", "image_format", "extension", "media_type"),
+    [
+        ("world", "PNG", "png", "image/png"),
+        ("characters/hero", "WEBP", "webp", "image/webp"),
+        ("world", "JPEG", "jpg", "image/jpeg"),
+    ],
 )
 def test_put_image_replaces_attachment_and_survives_resume(
-    client, storyteller, saved_cast, target, image_format, extension
+    client, storyteller, saved_cast, target, image_format, extension, media_type
 ):
     thread_id = _resume(client, saved_cast.story_id)
     url = f"/threads/{thread_id}/{target}/image"
@@ -374,10 +378,62 @@ def test_put_image_replaces_attachment_and_survives_resume(
         else:
             original_state["characters"][0]["character"]["image"] = filename
         assert response.json()["story"] == original_state
+        fetched = client.get(url)
+        assert fetched.status_code == 200
+        assert fetched.headers["content-type"] == media_type
+        assert fetched.content == data
 
     resumed = client.post(f"/saves/{saved_cast.story_id}/resume")
     assert resumed.json()["state"]["story"] == original_state
+    new_thread = resumed.json()["thread_id"]
+    assert client.get(f"/threads/{new_thread}/{target}/image").content == data
     assert len(list(folder.iterdir())) == 2
+
+
+@pytest.mark.parametrize("outside_folder", [False, True], ids=["missing-file", "outside-folder"])
+def test_get_image_rejects_unavailable_file(client, storyteller, saved_cast, outside_folder):
+    data = _image_bytes()
+    filename = f"{sha256(data).hexdigest()}.png"
+    save_path = storyteller.saves_dir / f"{saved_cast.story_id}.json"
+    save = persistence.load_story(save_path)
+    save["story"]["world"]["image"] = f"../{filename}" if outside_folder else filename
+    if outside_folder:
+        (storyteller.saves_dir / f"{saved_cast.story_id}.images").mkdir()
+        (storyteller.saves_dir / filename).write_bytes(data)
+    asyncio.run(storyteller.load(save, "1", "test-thread"))
+
+    assert client.get("/threads/test-thread/world/image").status_code == 404
+    assert client.get("/threads/test-thread/characters/witch/image").status_code == 404
+    assert client.get("/threads/test-thread/characters/missing/image").status_code == 404
+
+
+@pytest.mark.parametrize("target", ["world", "characters/hero"])
+def test_delete_image_clears_attachment_but_keeps_file(client, storyteller, saved_cast, target):
+    thread_id = _resume(client, saved_cast.story_id)
+    url = f"/threads/{thread_id}/{target}/image"
+    data = _image_bytes()
+    uploaded = client.put(url, files={"file": ("image.png", data, "image/png")})
+    assert uploaded.status_code == 200
+    expected_story = uploaded.json()["story"]
+    record = (
+        expected_story["world"]
+        if target == "world"
+        else expected_story["characters"][0]["character"]
+    )
+    folder = storyteller.saves_dir / f"{saved_cast.story_id}.images"
+    path = folder / record["image"]
+    record["image"] = None
+
+    for _ in range(2):
+        cleared = client.delete(url)
+        assert cleared.status_code == 200
+        assert cleared.json()["story"] == expected_story
+    assert client.get(url).status_code == 404
+    assert path.read_bytes() == data
+
+    resumed = client.post(f"/saves/{saved_cast.story_id}/resume").json()
+    assert resumed["state"]["story"] == expected_story
+    assert client.get(f"/threads/{resumed['thread_id']}/{target}/image").status_code == 404
 
 
 def _animated_png():
@@ -421,10 +477,12 @@ def test_put_image_with_unavailable_target_or_edit_lock(app, client, storyteller
     assert client.put(f"{base}/world/image").status_code == 422
     assert client.put("/threads/missing/world/image", files=files).status_code == 404
     assert client.put(f"{base}/characters/missing/image", files=files).status_code == 404
+    assert client.delete(f"{base}/characters/missing/image").status_code == 404
     lock = asyncio.Lock()
     asyncio.run(lock.acquire())
     app.state.thread_locks[thread_id] = lock
     assert client.put(f"{base}/world/image", files=files).status_code == 409
+    assert client.delete(f"{base}/world/image").status_code == 409
     lock.release()
     storyteller.saves_dir = None
     assert client.put(f"{base}/world/image", files=files).status_code == 409
