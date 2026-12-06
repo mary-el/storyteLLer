@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import streamlit as st
 from pydantic import BaseModel
 
+from app import images
 from app.state.schemas import Character, CharacterObject, Story, World, coerce_story
 
 
@@ -23,12 +25,14 @@ def _snapshot():
     return asyncio.run(st.session_state.storyteller.graph.aget_state(_config()))
 
 
-def _save(story: Story, success_message: str) -> None:
+def _save(story: Story, success_message: str, *, image_revision: str | None = None) -> None:
     warning = asyncio.run(
         st.session_state.storyteller.update_story(
             story, st.session_state.user_id, st.session_state.thread_id
         )
     )
+    if image_revision is not None:
+        st.session_state[image_revision] = st.session_state.get(image_revision, 0) + 1
     st.session_state.save_warning = warning
     if warning is None:
         st.toast(success_message)
@@ -67,17 +71,86 @@ def _model_fields(
     return values, new_locked
 
 
+def _saved_image_preview(saves_dir: Path | None, story_id: str, filename: str) -> None:
+    asset = images.find_image(saves_dir, story_id, filename) if saves_dir is not None else None
+    if asset is not None:
+        try:
+            st.image(asset[0].read_bytes(), width=240)
+        except OSError:
+            pass
+        else:
+            return
+    st.caption("Saved image unavailable.")
+
+
+def _edit_fields(
+    story_id: str,
+    record: World | Character,
+    locked: list[str],
+    prefix: str,
+    disabled: bool,
+) -> tuple[dict, list[str], str | None] | None:
+    """Render a form's fields and return the submitted edit once the image is ready."""
+    values, locked = _model_fields(record, locked, prefix, disabled)
+    saves_dir = st.session_state.storyteller.saves_dir
+    image_disabled = disabled or saves_dir is None
+    label = "world" if isinstance(record, World) else "character"
+    revision_key = f"image:{st.session_state.thread_id}:{story_id}:{label}:{prefix}"
+    widget_key = f"{revision_key}:{st.session_state.get(revision_key, 0)}"
+
+    if record.image is not None:
+        _saved_image_preview(saves_dir, story_id, record.image)
+    upload = st.file_uploader(
+        f"{label.capitalize()} image",
+        type=["png", "jpg", "jpeg", "webp"],
+        max_upload_size=images.MAX_IMAGE_BYTES // (1024 * 1024),
+        disabled=image_disabled,
+        help="Configure a save directory to edit images." if saves_dir is None else None,
+        key=widget_key,
+    )
+    clear = record.image is not None and st.checkbox(
+        "Clear image", disabled=image_disabled, key=f"{widget_key}:clear"
+    )
+    if not st.form_submit_button(f"Save {label}", disabled=disabled, type="primary") or disabled:
+        return None
+
+    values["image"] = record.image
+    if saves_dir is None or (upload is None and not clear):
+        return values, locked, None
+    if clear and upload is not None:
+        st.error("Choose a replacement or clear the saved image.")
+        return None
+    if upload is None:
+        values["image"] = None
+    else:
+        data = upload.getvalue()
+        if len(data) > images.MAX_IMAGE_BYTES:
+            st.error("Image exceeds 10 MiB.")
+            return None
+        try:
+            values["image"] = images.save_image(saves_dir, story_id, data)
+        except images.InvalidImage as exc:
+            st.error(str(exc))
+            return None
+        except OSError:
+            st.error("Could not save the image. Try saving again.")
+            return None
+    return values, locked, revision_key
+
+
 def _render_world(story: Story, disabled: bool) -> None:
     world = story.world
     assert world is not None
     st.subheader(f"World: {world.name}")
     with st.form("world_form", border=True):
-        values, locked = _model_fields(world, story.world_locked_fields, "world", disabled)
-        if st.form_submit_button("Save world", disabled=disabled, type="primary"):
-            edited = World(**values, image=world.image)
+        edit = _edit_fields(story.story_id, world, story.world_locked_fields, "world", disabled)
+        if edit is not None:
+            values, locked, image_revision = edit
+            edited = World(**values)
             _save(
                 story.model_copy(update={"world": edited, "world_locked_fields": locked}),
                 "World saved",
+                image_revision=image_revision,
             )
 
 
@@ -130,14 +203,19 @@ def _render_characters(story: Story, disabled: bool) -> None:
     for co in story.characters:
         with st.expander(co.character.name):
             with st.form(f"character_form_{co.object_id}", border=False):
-                values, locked = _model_fields(
-                    co.character, co.locked_fields, co.object_id, disabled
+                edit = _edit_fields(
+                    story.story_id, co.character, co.locked_fields, co.object_id, disabled
                 )
-                if st.form_submit_button("Save character", disabled=disabled, type="primary"):
-                    _save(
-                        story.update_character(co.object_id, Character(**values), locked),
-                        f"{values['name']} saved",
-                    )
+                if edit is not None:
+                    values, locked, image_revision = edit
+                    character = Character(**values)
+                    updated = story.update_character(co.object_id, character, locked)
+                    if image_revision is not None:
+                        target = next(
+                            entry for entry in updated.characters if entry.object_id == co.object_id
+                        )
+                        target.character.image = character.image
+                    _save(updated, f"{character.name} saved", image_revision=image_revision)
             _delete_character(story, co, disabled)
 
 

@@ -73,6 +73,8 @@ Chat actions:
 
 World creation starts automatically on first load (same bootstrap as the CLI). Saving an edit on **World & Characters** updates live graph state and the save file, so the next turn uses the change.
 
+Choose a PNG, JPEG, or WebP file in the world or character form to add or replace its image. Select **Clear image** to remove the attachment while keeping the file on disk. **Save world** or **Save character** applies the image change along with your text and lock edits.
+
 **HTTP API**
 
 ```bash

@@ -1,9 +1,11 @@
 import asyncio
+from io import BytesIO
 
 import pytest
+from PIL import Image
 from streamlit.testing.v1 import AppTest
 
-from app import persistence
+from app import images, persistence
 from app.config import load_app_config
 from app.graph import Storyteller
 from app.state.schemas import Character, CharacterObject, Story, World
@@ -47,6 +49,12 @@ def _current(storyteller: Storyteller) -> Story:
     return Story.model_validate(state["story"])
 
 
+def _png(color: str = "red") -> bytes:
+    with Image.new("RGB", (2, 2), color) as image, BytesIO() as output:
+        image.save(output, format="PNG")
+        return output.getvalue()
+
+
 def test_no_world_shows_hint(storyteller):
     at = _app(storyteller).run()
     assert not at.exception
@@ -58,6 +66,7 @@ def test_edit_and_lock_world_field(storyteller):
     at = _app(storyteller).run()
     assert not at.exception
     assert "Image" not in [field.label for field in at.text_area]
+    assert at.file_uploader[0].disabled
 
     at.text_input[0].set_value("New Ithaca")
     at.checkbox[0].check()
@@ -82,18 +91,84 @@ def test_world_save_failure_reports_the_in_memory_edit(storyteller, tmp_path, mo
 
     with monkeypatch.context() as patch:
         patch.setattr(persistence, "save_story", disk_failure)
+        at.file_uploader[0].upload("world.png", _png(), "image/png")
         at.text_input[0].set_value("New Ithaca")
         at.button[0].click().run()
 
     assert not at.exception
     assert "in memory only" in at.warning[0].value
     assert not at.get("toast")
-    assert _current(storyteller).world.name == "New Ithaca"
+    world = _current(storyteller).world
+    assert world.name == "New Ithaca"
+    assert images.find_image(tmp_path, story.story_id, world.image)[0].read_bytes() == _png()
 
     at.button[0].click().run()
     assert not at.warning
     path = tmp_path / f"{story.story_id}.json"
-    assert persistence.load_story(path)["story"]["world"]["name"] == "New Ithaca"
+    saved_world = persistence.load_story(path)["story"]["world"]
+    assert saved_world["name"] == "New Ithaca"
+    assert saved_world["image"] == world.image
+
+
+def test_world_image_replace_and_clear_persists(storyteller, tmp_path):
+    storyteller.saves_dir = tmp_path
+    story = Story(world=World(name="Ithaca"))
+    _load(storyteller, story)
+    at = _app(storyteller).run()
+
+    for color in ("red", "red", "blue"):
+        at.file_uploader[0].upload("world.png", _png(color), "image/png")
+        at.button[0].click().run()
+        assert not at.exception
+        assert at.get("imgs")
+        assert at.file_uploader[0].value is None
+
+    save_path = tmp_path / f"{story.story_id}.json"
+    save = persistence.load_story(save_path)
+    filename = save["story"]["world"]["image"]
+    path, _ = images.find_image(tmp_path, story.story_id, filename)
+    assert path.read_bytes() == _png("blue")
+    assert len(list(path.parent.iterdir())) == 2
+
+    asyncio.run(storyteller.load(save, "1", "t1"))
+    at = _app(storyteller).run()
+    assert at.get("imgs")
+    next(box for box in at.checkbox if box.label == "Clear image").check()
+    at.button[0].click().run()
+    assert not at.get("imgs")
+    assert persistence.load_story(save_path)["story"]["world"]["image"] is None
+    assert path.exists()
+
+
+@pytest.mark.parametrize("failure", ["invalid", "disk", "conflict", "oversized"])
+def test_failed_world_image_edit_keeps_draft(storyteller, tmp_path, monkeypatch, failure):
+    storyteller.saves_dir = tmp_path
+    _load(storyteller, _story())
+    at = _app(storyteller).run()
+    assert any(caption.value == "Saved image unavailable." for caption in at.caption)
+    data = _png()
+
+    if failure == "invalid":
+        data = b"not a PNG"
+    elif failure == "disk":
+
+        def fail_write(*args):
+            raise OSError("disk unavailable")
+
+        monkeypatch.setattr(images, "save_image", fail_write)
+    elif failure == "conflict":
+        next(box for box in at.checkbox if box.label == "Clear image").check()
+    else:
+        data = bytes(images.MAX_IMAGE_BYTES + 1)
+
+    at.file_uploader[0].upload("world.png", data, "image/png")
+    at.text_input[0].set_value("New Ithaca")
+    at.button[0].click().run()
+    assert at.error and not at.exception
+    assert at.text_input[0].value == "New Ithaca"
+    assert at.file_uploader[0].value is not None
+    assert _current(storyteller).world == World(name="Ithaca", image="ithaca.png")
+    assert not list(tmp_path.glob("*.json"))
 
 
 def test_edit_character(storyteller):
@@ -110,6 +185,44 @@ def test_edit_character(storyteller):
     assert story.characters[0].character.name == "Ulysses"
     assert story.characters[0].character.image == "odysseus.png"
     assert story.world.name == "Ithaca"
+
+
+def test_edit_character_image_keeps_other_records(storyteller, tmp_path):
+    storyteller.saves_dir = tmp_path
+    story = _story().add_character(Character(name="Circe"))
+    _load(storyteller, story)
+    at = _app(storyteller).run()
+    character_id = story.characters[1].object_id
+
+    at.file_uploader[2].upload("circe.png", _png(), "image/png")
+    next(box for box in at.checkbox if box.key.startswith(f"{character_id}_name_")).check()
+    saves = [button for button in at.button if button.label == "Save character"]
+    saves[1].click().run()
+    assert not at.exception
+    assert at.file_uploader[2].value is None
+
+    updated = _current(storyteller)
+    assert updated.world == story.world
+    assert updated.characters[0] == story.characters[0]
+    assert updated.characters[1].locked_fields == ["name"]
+    filename = updated.characters[1].character.image
+    asset, _ = images.find_image(tmp_path, story.story_id, filename)
+    assert asset.read_bytes() == _png()
+
+    next(field for field in at.text_input if field.value == "Circe").set_value("Kirke")
+    [button for button in at.button if button.label == "Save character"][1].click().run()
+    character = _current(storyteller).characters[1].character
+    assert character.name == "Kirke"
+    assert character.image == filename
+
+    next(
+        box for box in at.checkbox if box.label == "Clear image" and f":{character_id}:" in box.key
+    ).check()
+    [button for button in at.button if button.label == "Save character"][1].click().run()
+    saved = persistence.load_story(tmp_path / f"{story.story_id}.json")["story"]
+    assert saved["characters"][1]["character"]["image"] is None
+    assert saved["characters"][1]["locked_fields"] == ["name"]
+    assert asset.exists()
 
 
 def test_add_character(storyteller):
