@@ -67,6 +67,7 @@ def test_edit_and_lock_world_field(storyteller):
     assert not at.exception
     assert "Image" not in [field.label for field in at.text_area]
     assert at.file_uploader[0].disabled
+    assert next(button for button in at.button if button.label == "Clear image").disabled
 
     at.text_input[0].set_value("New Ithaca")
     at.checkbox[0].check()
@@ -133,7 +134,16 @@ def test_world_image_replace_and_clear_persists(storyteller, tmp_path):
     asyncio.run(storyteller.load(save, "1", "t1"))
     at = _app(storyteller).run()
     assert at.get("imgs")
-    next(box for box in at.checkbox if box.label == "Clear image").check()
+    at.text_input[0].set_value("New Ithaca")
+    next(button for button in at.button if button.label == "Clear image").click().run()
+    assert at.get("imgs")
+    assert _current(storyteller).world == World(name="Ithaca", image=filename)
+    assert at.text_input[0].value == "New Ithaca"
+    next(button for button in at.button if button.label == "Undo clear").click().run()
+    at.button[0].click().run()
+    assert _current(storyteller).world == World(name="New Ithaca", image=filename)
+
+    next(button for button in at.button if button.label == "Clear image").click().run()
     at.button[0].click().run()
     assert not at.get("imgs")
     assert persistence.load_story(save_path)["story"]["world"]["image"] is None
@@ -156,13 +166,13 @@ def test_failed_world_image_edit_keeps_draft(storyteller, tmp_path, monkeypatch,
             raise OSError("disk unavailable")
 
         monkeypatch.setattr(images, "save_image", fail_write)
-    elif failure == "conflict":
-        next(box for box in at.checkbox if box.label == "Clear image").check()
-    else:
+    elif failure == "oversized":
         data = bytes(images.MAX_IMAGE_BYTES + 1)
 
     at.file_uploader[0].upload("world.png", data, "image/png")
     at.text_input[0].set_value("New Ithaca")
+    if failure == "conflict":
+        next(button for button in at.button if button.label == "Clear image").click().run()
     at.button[0].click().run()
     assert at.error and not at.exception
     assert at.text_input[0].value == "New Ithaca"
@@ -216,8 +226,11 @@ def test_edit_character_image_keeps_other_records(storyteller, tmp_path):
     assert character.image == filename
 
     next(
-        box for box in at.checkbox if box.label == "Clear image" and f":{character_id}:" in box.key
-    ).check()
+        button
+        for button in at.button
+        if button.label == "Clear image" and f":{character_id}:" in button.key
+    ).click().run()
+    assert _current(storyteller).characters[1].character.image == filename
     [button for button in at.button if button.label == "Save character"][1].click().run()
     saved = persistence.load_story(tmp_path / f"{story.story_id}.json")["story"]
     assert saved["characters"][1]["character"]["image"] is None

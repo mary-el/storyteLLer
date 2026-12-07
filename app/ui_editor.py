@@ -33,6 +33,7 @@ def _save(story: Story, success_message: str, *, image_revision: str | None = No
     )
     if image_revision is not None:
         st.session_state[image_revision] = st.session_state.get(image_revision, 0) + 1
+        st.session_state.pop(f"{image_revision}:clear", None)
     st.session_state.save_warning = warning
     if warning is None:
         st.toast(success_message)
@@ -83,6 +84,13 @@ def _saved_image_preview(saves_dir: Path | None, story_id: str, filename: str) -
     st.caption("Saved image unavailable.")
 
 
+def _toggle_image_clear(key: str, filename: str) -> None:
+    if st.session_state.get(key) == filename:
+        st.session_state.pop(key)
+    else:
+        st.session_state[key] = filename
+
+
 def _edit_fields(
     story_id: str,
     record: World | Character,
@@ -108,10 +116,21 @@ def _edit_fields(
         help="Configure a save directory to edit images." if saves_dir is None else None,
         key=widget_key,
     )
-    clear = record.image is not None and st.checkbox(
-        "Clear image", disabled=image_disabled, key=f"{widget_key}:clear"
-    )
-    if not st.form_submit_button(f"Save {label}", disabled=disabled, type="primary") or disabled:
+    clear_key = f"{revision_key}:clear"
+    clear = record.image is not None and st.session_state.get(clear_key) == record.image
+    with st.container(horizontal=True):
+        submitted = st.form_submit_button(f"Save {label}", disabled=disabled, type="primary")
+        if record.image is not None:
+            st.form_submit_button(
+                "Undo clear" if clear else "Clear image",
+                key=f"{widget_key}:clear-button",
+                disabled=image_disabled,
+                on_click=_toggle_image_clear,
+                args=(clear_key, record.image),
+            )
+    if clear:
+        st.caption("Image will be cleared when you save.")
+    if not submitted or disabled:
         return None
 
     values["image"] = record.image
