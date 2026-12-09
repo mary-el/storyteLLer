@@ -61,7 +61,7 @@ streamlit run app/ui.py
 
 Two pages, sharing the current story:
 
-- **Chat** — play the story. The sidebar shows phase, world, characters, rolling summary, and events.
+- **Chat** — play the story. The sidebar shows phase, world, characters, rolling summary, and events. Saved world and character images appear above their details.
 - **World & Characters** — edit the current story's world and each character. Lock a field to keep the narrator from overwriting it; you can still change it here. Add a character or delete one from the same page.
 
 Chat actions:

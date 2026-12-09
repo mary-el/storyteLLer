@@ -13,6 +13,7 @@ import streamlit as st
 from app import persistence
 from app.graph import Storyteller
 from app.state.schemas import coerce_story
+from app.ui_images import render_saved_image
 from app.utils import STRUCTURED_OUTPUT_ERROR, logger, split_thinking, strip_thinking
 
 dotenv.load_dotenv()
@@ -115,6 +116,7 @@ def _render_load_section() -> None:
 
 
 def _render_sidebar(story, phase: str) -> None:
+    saves_dir = st.session_state.storyteller.saves_dir
     with st.sidebar:
         st.title("storyteLLer")
         if st.button("New Story", use_container_width=True):
@@ -128,6 +130,7 @@ def _render_sidebar(story, phase: str) -> None:
 
         if story and story.world:
             st.markdown(f"**World:** {story.world.name}")
+            render_saved_image(saves_dir, story.story_id, story.world.image)
             with st.expander("World details"):
                 st.json(story.world.model_dump(exclude={"image"}), expanded=False)
         else:
@@ -138,8 +141,10 @@ def _render_sidebar(story, phase: str) -> None:
         if story and story.characters:
             st.markdown(f"**Characters** ({len(story.characters)})")
             for co in story.characters:
-                with st.expander(co.character.name):
-                    st.json(co.character.model_dump(exclude={"image"}), expanded=False)
+                character = co.character
+                render_saved_image(saves_dir, story.story_id, character.image)
+                with st.expander(character.name):
+                    st.json(character.model_dump(exclude={"image"}), expanded=False)
         else:
             st.caption("No characters yet.")
 

@@ -1,12 +1,14 @@
 import asyncio
 import json
+from io import BytesIO
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, message_to_dict
 from langchain_openai import ChatOpenAI
+from PIL import Image
 from streamlit.testing.v1 import AppTest
 
-from app import persistence
+from app import images, persistence
 from app.config import load_app_config
 from app.graph import Storyteller
 from app.state.schemas import Character, CharacterObject, Story, StoryEvent, TurnSummary, World
@@ -73,6 +75,85 @@ def _app(storyteller: Storyteller, monkeypatch) -> AppTest:
     at.session_state.thread_id = "t1"
     at.session_state.editor_page = st.Page(lambda: None, title="World", url_path="editor")
     return at
+
+
+def _store_image(saves_dir, story_id: str, color: str) -> str:
+    with Image.new("RGB", (2, 2), color) as image, BytesIO() as output:
+        image.save(output, format="PNG")
+        return images.save_image(saves_dir, story_id, output.getvalue())
+
+
+@pytest.mark.parametrize("image_state", ["saved", "missing", "unset"])
+def test_world_image_appears_above_collapsed_details(
+    storyteller, tmp_path, monkeypatch, image_state
+):
+    storyteller.saves_dir = tmp_path
+    story = Story(world=World(name="Ithaca"))
+    if image_state == "saved":
+        story.world.image = _store_image(tmp_path, story.story_id, "blue")
+    elif image_state == "missing":
+        story.world.image = f"{'0' * 64}.png"
+    save = {"story": story.model_dump(mode="json", exclude_none=True), "phase": "story"}
+    asyncio.run(storyteller.load(save, "1", "t1"))
+
+    at = _app(storyteller, monkeypatch).run()
+
+    assert not at.exception
+    details = at.sidebar.expander[0]
+    assert details.label == "World details"
+    assert not details.proto.expanded
+    assert json.loads(details.json[0].value)["name"] == "Ithaca"
+    previews = at.sidebar.get("imgs")
+    if image_state == "saved":
+        [preview] = previews
+        elements = list(at.sidebar.children.values())
+        assert elements[elements.index(details) - 1] is preview
+    else:
+        assert not previews
+
+
+def test_character_images_follow_their_details_and_saved_edits(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    story = Story(
+        world=World(name="Ithaca"),
+        characters=[
+            CharacterObject(character=Character(name="Odysseus")),
+            CharacterObject(character=Character(name="Penelope")),
+        ],
+    )
+    odysseus, penelope = [co.character for co in story.characters]
+    odysseus.image = _store_image(tmp_path, story.story_id, "blue")
+    penelope.image = _store_image(tmp_path, story.story_id, "green")
+    save = {"story": story.model_dump(mode="json"), "phase": "story"}
+    asyncio.run(storyteller.load(save, "1", "t1"))
+
+    at = _app(storyteller, monkeypatch).run()
+    assert not at.exception
+    details = at.sidebar.expander[1:3]
+    assert [panel.label for panel in details] == ["Odysseus", "Penelope"]
+    previews = at.sidebar.get("imgs")
+    elements = list(at.sidebar.children.values())
+    for preview, panel in zip(previews, details, strict=True):
+        assert not panel.proto.expanded
+        assert elements[elements.index(panel) - 1] is preview
+    odysseus_url, penelope_url = [preview.proto.imgs[0].url for preview in previews]
+    assert odysseus_url != penelope_url
+
+    odysseus.image = _store_image(tmp_path, story.story_id, "red")
+    assert asyncio.run(storyteller.update_story(story, "1", "t1")) is None
+    at.run()
+    assert not at.exception
+    replacement, unchanged = at.sidebar.get("imgs")
+    assert replacement.proto.imgs[0].url != odysseus_url
+    assert unchanged.proto.imgs[0].url == penelope_url
+
+    odysseus.image = None
+    assert asyncio.run(storyteller.update_story(story, "1", "t1")) is None
+    at.run()
+    assert not at.exception
+    [remaining] = at.sidebar.get("imgs")
+    assert remaining.proto.imgs[0].url == penelope_url
+    assert at.sidebar.expander[1].label == "Odysseus"
 
 
 def test_rewrite_fills_composer_and_confirm_truncates_before_reply(storyteller, monkeypatch):

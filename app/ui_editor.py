@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 
 import streamlit as st
 from pydantic import BaseModel
 
 from app import images
 from app.state.schemas import Character, CharacterObject, Story, World, coerce_story
+from app.ui_images import render_saved_image
 
 
 def _config() -> dict:
@@ -72,18 +72,6 @@ def _model_fields(
     return values, new_locked
 
 
-def _saved_image_preview(saves_dir: Path | None, story_id: str, filename: str) -> None:
-    asset = images.find_image(saves_dir, story_id, filename) if saves_dir is not None else None
-    if asset is not None:
-        try:
-            st.image(asset[0].read_bytes(), width=240)
-        except OSError:
-            pass
-        else:
-            return
-    st.caption("Saved image unavailable.")
-
-
 def _toggle_image_clear(key: str, filename: str) -> None:
     if st.session_state.get(key) == filename:
         st.session_state.pop(key)
@@ -106,8 +94,8 @@ def _edit_fields(
     revision_key = f"image:{st.session_state.thread_id}:{story_id}:{label}:{prefix}"
     widget_key = f"{revision_key}:{st.session_state.get(revision_key, 0)}"
 
-    if record.image is not None:
-        _saved_image_preview(saves_dir, story_id, record.image)
+    if record.image is not None and not render_saved_image(saves_dir, story_id, record.image):
+        st.caption("Saved image unavailable.")
     upload = st.file_uploader(
         f"{label.capitalize()} image",
         type=["png", "jpg", "jpeg", "webp"],
