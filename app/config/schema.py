@@ -63,6 +63,14 @@ class AgentsConfig(BaseModel):
     world: ObjectAgentConfig
 
 
+class ImageGenerationConfig(BaseModel):
+    """Image model and prompt prefixes for worlds and characters."""
+
+    model: str
+    world_prompt: str = "Create an illustration of this story world."
+    character_prompt: str = "Create a portrait of this character."
+
+
 class AppConfig(BaseModel):
     greeting: str = Field(
         default="Welcome to StoryteLLer! Let's build your world. Describe the setting you want to play in.",
@@ -73,4 +81,5 @@ class AppConfig(BaseModel):
     story_update: StoryUpdateConfig
     object_generator: ObjectGeneratorConfig = Field(default_factory=ObjectGeneratorConfig)
     agents: AgentsConfig
+    image_generation: ImageGenerationConfig | None = None
     saves_dir: str = "saves"

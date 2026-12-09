@@ -23,6 +23,10 @@ class TestDefaultConfig:
         assert config.story_narrator.system_prompt
         assert config.agents.character.instructions
         assert config.agents.world.generation_instructions
+        assert config.image_generation is not None
+        assert config.image_generation.model
+        assert "{world}" in config.image_generation.world_prompt
+        assert "{character}" in config.image_generation.character_prompt
 
     def test_explicit_path(self, tmp_path):
         path = tmp_path / "config.yaml"
@@ -31,11 +35,19 @@ class TestDefaultConfig:
         assert config.story_narrator.system_prompt == "narrate"
 
     def test_env_var_path(self, tmp_path, monkeypatch):
+        image_generation = {
+            "model": "image-model",
+            "world_prompt": "Paint an illustrated map.",
+            "character_prompt": "Draw an ink portrait.",
+        }
+        custom_config = {**MINIMAL_CONFIG, "image_generation": image_generation}
         path = tmp_path / "config.yaml"
-        path.write_text(yaml.safe_dump(MINIMAL_CONFIG), encoding="utf-8")
+        path.write_text(yaml.safe_dump(custom_config), encoding="utf-8")
         monkeypatch.setenv("APP_CONFIG_PATH", str(path))
         config = load_app_config()
         assert config.story_narrator.system_prompt == "narrate"
+        assert config.image_generation is not None
+        assert config.image_generation.model_dump() == image_generation
 
 
 class TestSchemaValidation:
@@ -45,6 +57,29 @@ class TestSchemaValidation:
         assert config.story_narrator.max_trim_tokens == 1000
         assert config.object_generator.max_trim_tokens == 8192
         assert config.greeting
+        assert config.image_generation is None
+
+    def test_image_generation_prompt_defaults(self):
+        config = AppConfig.model_validate(
+            {**MINIMAL_CONFIG, "image_generation": {"model": "image-model"}}
+        )
+        assert config.image_generation is not None
+        assert config.image_generation.world_prompt == "Create an illustration of this story world."
+        assert config.image_generation.character_prompt == "Create a portrait of this character."
+
+    @pytest.mark.parametrize(
+        ("settings", "field"),
+        [
+            ({}, "model"),
+            ({"model": None}, "model"),
+            ({"model": "image-model", "world_prompt": ["Paint a map."]}, "world_prompt"),
+            ({"model": "image-model", "character_prompt": None}, "character_prompt"),
+        ],
+    )
+    def test_invalid_image_generation_settings_fail(self, settings, field):
+        with pytest.raises(ValidationError) as exc_info:
+            AppConfig.model_validate({**MINIMAL_CONFIG, "image_generation": settings})
+        assert [error["loc"] for error in exc_info.value.errors()] == [("image_generation", field)]
 
     def test_missing_required_section_fails(self):
         broken = {k: v for k, v in MINIMAL_CONFIG.items() if k != "story_narrator"}

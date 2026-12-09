@@ -40,6 +40,19 @@ OPENAI_API_KEY=your_key_here
 
 The default provider and model come from `llm.base_url` and `llm.model` in [`app/config/default.yaml`](app/config/default.yaml). To use another OpenAI-compatible provider, set those fields and use its key for `OPENAI_API_KEY`. Set `APP_CONFIG_PATH` to load your own YAML configuration.
 
+### Image generation settings
+
+The optional `image_generation` section configures the model and prompt prefixes for the planned world and character image actions. To opt in, add this block to the YAML file loaded through `APP_CONFIG_PATH` or uncomment the example in the bundled configuration.
+
+```yaml
+image_generation:
+  model: gpt-image-2.5-sunburst
+  world_prompt: Create an illustration of this story world.
+  character_prompt: Create a portrait of this character.
+```
+
+Set `model` to an image generation model and customize either prompt independently. The prompts shown above are the defaults. Omit `image_generation` to leave generation disabled.
+
 ## Run
 
 **CLI**

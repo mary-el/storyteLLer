@@ -13,6 +13,11 @@ llm:
   temperature: 0.6
   max_tokens: 65536
 
+image_generation:
+  model: gpt-image-2.5-sunburst
+  world_prompt: "Create an illustration of this world by description: {world}"
+  character_prompt: "Create a portrait of this character by description: {character}"
+
 story_narrator:
   max_trim_tokens: 32768
   max_previous_events: 10
