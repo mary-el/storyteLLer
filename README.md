@@ -42,16 +42,16 @@ The default provider and model come from `llm.base_url` and `llm.model` in [`app
 
 ### Image generation settings
 
-The optional `image_generation` section configures the model and prompt prefixes for the planned world and character image actions. To opt in, add this block to the YAML file loaded through `APP_CONFIG_PATH` or uncomment the example in the bundled configuration.
+The optional `image_generation` section configures the model and prompts for the planned world and character image actions.
 
 ```yaml
 image_generation:
   model: gpt-image-2.5-sunburst
-  world_prompt: Create an illustration of this story world.
-  character_prompt: Create a portrait of this character.
+  world_prompt: "Create an illustration of this world by description: {world}"
+  character_prompt: "Create a portrait of this character by description: {character}"
 ```
 
-Set `model` to an image generation model and customize either prompt independently. The prompts shown above are the defaults. Omit `image_generation` to leave generation disabled.
+Set `model` to an image generation model and customize either prompt independently. The prompts shown above are the defaults. Like the other prompts, they are Python format strings: `{world}` and `{character}` are replaced with the saved description, and any literal braces must be doubled. Omit `image_generation` to leave generation disabled.
 
 ## Run
 

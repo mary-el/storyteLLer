@@ -64,8 +64,8 @@ class TestSchemaValidation:
             {**MINIMAL_CONFIG, "image_generation": {"model": "image-model"}}
         )
         assert config.image_generation is not None
-        assert config.image_generation.world_prompt == "Create an illustration of this story world."
-        assert config.image_generation.character_prompt == "Create a portrait of this character."
+        assert "{world}" in config.image_generation.world_prompt
+        assert "{character}" in config.image_generation.character_prompt
 
     @pytest.mark.parametrize(
         ("settings", "field"),

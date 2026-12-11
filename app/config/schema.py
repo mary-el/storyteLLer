@@ -67,8 +67,8 @@ class ImageGenerationConfig(BaseModel):
     """Image model and prompt prefixes for worlds and characters."""
 
     model: str
-    world_prompt: str = "Create an illustration of this story world."
-    character_prompt: str = "Create a portrait of this character."
+    world_prompt: str = "Create an illustration of this world by description: {world}"
+    character_prompt: str = "Create a portrait of this character by description: {character}"
 
 
 class AppConfig(BaseModel):
