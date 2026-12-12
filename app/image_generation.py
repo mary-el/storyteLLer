@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from typing import Any
 
@@ -15,6 +16,14 @@ REQUEST_TIMEOUT_SECONDS = 180.0
 
 class ImageGenerationError(Exception):
     """Base class for image generation failures."""
+
+
+class ImageGenerationUnavailable(ImageGenerationError):
+    """Generation is not configured, or there is nowhere to store the result."""
+
+
+class MissingImageDescription(ImageGenerationError):
+    """The target has no visual description to generate from."""
 
 
 class ImageProviderError(ImageGenerationError):
@@ -65,20 +74,22 @@ async def generate_image(
     environment credentials.
     """
     owns_client = client is None
-    if client is None:
-        client = AsyncOpenAI(timeout=REQUEST_TIMEOUT_SECONDS, max_retries=0)
     try:
-        response = await client.images.generate(
-            model=model,
-            prompt=prompt,
-            n=1,
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-    except openai.APITimeoutError as exc:
+        if client is None:
+            client = AsyncOpenAI(max_retries=0)
+        # The SDK timeout applies per network operation; bound the whole request too.
+        async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
+            response = await client.images.generate(
+                model=model,
+                prompt=prompt,
+                n=1,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+    except (openai.APITimeoutError, TimeoutError) as exc:
         raise ImageTimeoutError("Image generation timed out.") from exc
     except openai.OpenAIError as exc:
         raise ImageProviderError(f"Image provider error: {exc}") from exc
     finally:
-        if owns_client:
+        if owns_client and client is not None:
             await client.close()
     return _decode(response)

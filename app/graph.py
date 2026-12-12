@@ -1,5 +1,6 @@
 """Storyteller session operations backed by a LangGraph checkpoint."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -13,12 +14,12 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel
 
-from app import persistence
+from app import image_generation, images, persistence
 from app.agents.character_agent import CharacterAgent
 from app.agents.world_gen import WorldGenerator
 from app.config import AppConfig, load_app_config
 from app.history import rewound_story, user_messages
-from app.state.schemas import Story, coerce_story
+from app.state.schemas import Character, Story, World, coerce_story
 from app.story_workflow import FINALIZE_TURN, build_story_graph
 from app.story_workflow import finalize_turn_node as _finalize_turn_node
 from app.utils import (
@@ -248,6 +249,49 @@ class Storyteller:
     ) -> str | None:
         """Apply a manual edit and return any save warning."""
         return await self._update_and_save(_thread_config(user_id, thread_id), {"story": story})
+
+    async def _generate_image_file(self, story_id: str, subject: World | Character) -> str:
+        """Generate one image for `subject` and store it, returning the attachment filename.
+
+        Checks prerequisites before any provider call. Raises ImageGenerationError
+        subclasses for unavailable configuration, a missing description, or provider
+        and output failures. OSError propagates when the file cannot be written.
+        """
+        settings = self.config.image_generation
+        if settings is None:
+            raise image_generation.ImageGenerationUnavailable("Image generation is not enabled.")
+        if self.saves_dir is None:
+            raise image_generation.ImageGenerationUnavailable(
+                "Image generation requires a save directory."
+            )
+        description = subject.image_description()
+        if description is None:
+            raise image_generation.MissingImageDescription(
+                "Add a description before generating an image."
+            )
+        kind = type(subject).__name__.lower()  # "world" or "character"
+        try:
+            prompt = getattr(settings, f"{kind}_prompt").format(**{kind: description})
+        except (KeyError, IndexError, ValueError) as exc:
+            raise image_generation.ImageGenerationUnavailable(
+                f"Invalid image_generation.{kind}_prompt: {exc}"
+            ) from exc
+        data = await image_generation.generate_image(model=settings.model, prompt=prompt)
+        try:
+            return await asyncio.to_thread(images.save_image, self.saves_dir, story_id, data)
+        except images.InvalidImage as exc:
+            raise image_generation.InvalidImageResult(str(exc)) from exc
+
+    async def generate_world_image(self, story: Story) -> Story:
+        """Return a copy of `story` whose world has a newly generated image attached.
+
+        The caller applies it with `update_story` and handles any save warning.
+        """
+        if story.world is None:
+            raise ValueError("Story has no world.")
+        filename = await self._generate_image_file(story.story_id, story.world)
+        world = story.world.model_copy(update={"image": filename})
+        return story.model_copy(update={"world": world})
 
     async def rewind_to_user_message(
         self, user_id: str, thread_id: str | None, user_message_id: str

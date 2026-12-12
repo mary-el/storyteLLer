@@ -198,3 +198,31 @@ class TestApplyLocks:
     def test_unknown_field_ignored(self):
         new = World(name="New")
         assert apply_locks(World(name="Old"), new, ["missing"]).name == "New"
+
+
+def test_world_image_description_lists_every_known_field():
+    world = World(
+        name="Eldoria",
+        description="Old shores",
+        history="Founded by exiles",
+        culture="Seafaring",
+        image="eldoria.png",
+    )
+    assert world.image_description() == (
+        "Name: Eldoria\n"
+        "Description: Old shores\n"
+        "History: Founded by exiles\n"
+        "Culture: Seafaring"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "description", "expected"),
+    [
+        ("Unknown", " Old shores ", "Description: Old shores"),
+        ("Eldoria", "Unknown", None),
+        ("Eldoria", "  ", None),
+    ],
+)
+def test_world_image_description_requires_description(name, description, expected):
+    assert World(name=name, description=description).image_description() == expected

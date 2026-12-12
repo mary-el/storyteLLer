@@ -10,6 +10,24 @@ class BaseObject(BaseModel):
     object_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
 
 
+def _known(text: str) -> str | None:
+    """Return stripped text, or None when blank or the schema's `Unknown` default."""
+    text = text.strip()
+    return None if not text or text.casefold() == "unknown" else text
+
+
+def _image_subject(model: BaseModel, required_field: str) -> str | None:
+    """List every known text field as `Label: value`, or None without `required_field`."""
+    if _known(getattr(model, required_field)) is None:
+        return None
+    lines = []
+    for field in type(model).model_fields:
+        value = getattr(model, field)
+        if field != "image" and isinstance(value, str) and (known := _known(value)):
+            lines.append(f"{field.replace('_', ' ').capitalize()}: {known}")
+    return "\n".join(lines)
+
+
 class Character(BaseModel):
     """A character in the story. Do not add nonexistent fields."""
 
@@ -36,6 +54,10 @@ class World(BaseModel):
     politics: str = Field("Unknown", description="The politics of the world")
     economy: str = Field("Unknown", description="The economy of the world")
     image: SkipJsonSchema[str | None] = None
+
+    def image_description(self) -> str | None:
+        """Known fields as text for image generation; None without a description."""
+        return _image_subject(self, "description")
 
 
 class CharacterObject(BaseObject):

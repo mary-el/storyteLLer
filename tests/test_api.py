@@ -12,7 +12,9 @@ from PIL import Image
 from app import persistence
 from app.api import create_app
 from app.config import load_app_config
+from app.config.schema import ImageGenerationConfig
 from app.graph import Storyteller
+from app.image_generation import ImageProviderError, ImageTimeoutError, InvalidImageResult
 from app.state.schemas import Character, CharacterObject, Story, StoryEvent, TurnSummary, World
 from app.utils import STRUCTURED_OUTPUT_ERROR, StoryResponse
 
@@ -794,4 +796,140 @@ def test_character_write_releases_lock(app, client, saved_cast):
     assert not app.state.thread_locks[thread_id].locked()
     deleted = client.delete(f"/threads/{thread_id}/characters/hero")
     assert deleted.status_code == 200
+    assert not app.state.thread_locks[thread_id].locked()
+
+
+@pytest.fixture
+def provider(storyteller, monkeypatch):
+    """Enable image generation with a stubbed provider that records its calls."""
+    storyteller.config = storyteller.config.model_copy(
+        update={"image_generation": ImageGenerationConfig(model="image-model")}
+    )
+
+    class Stub:
+        calls: list[tuple[str, str]] = []
+        results: list = [_image_bytes(color="green")]
+
+    async def fake_generate(*, model, prompt, client=None):
+        Stub.calls.append((model, prompt))
+        result = Stub.results[min(len(Stub.calls), len(Stub.results)) - 1]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    Stub.calls = []
+    monkeypatch.setattr("app.image_generation.generate_image", fake_generate)
+    return Stub
+
+
+def test_generate_world_image_attaches_and_survives_resume(
+    client, storyteller, saved_cast, provider
+):
+    provider.results = [_image_bytes(color="green"), _image_bytes(color="blue")]
+    thread_id = _resume(client, saved_cast.story_id)
+    url = f"/threads/{thread_id}/world/image"
+    folder = storyteller.saves_dir / f"{saved_cast.story_id}.images"
+
+    for color in ("green", "blue"):
+        response = client.post(f"{url}/generate")
+        assert response.status_code == 200
+        assert "save_warning" not in response.json()
+        filename = response.json()["story"]["world"]["image"]
+        assert filename != "eldoria.png"
+        data = _image_bytes(color=color)
+        assert filename == f"{sha256(data).hexdigest()}.png"
+        assert client.get(url).content == data
+
+    assert len(list(folder.iterdir())) == 2
+    model, prompt = provider.calls[0]
+    assert model == "image-model"
+    assert "Name: Eldoria" in prompt
+    assert "Description: Old shores" in prompt
+    assert "History: Unknown" not in prompt
+    assert prompt.startswith("Create an illustration of this world")
+    state = client.get(f"/threads/{thread_id}/state").json()["story"]
+    assert [c["character"]["image"] for c in state["characters"]] == ["odysseus.png", None]
+
+    resumed = client.post(f"/saves/{saved_cast.story_id}/resume").json()
+    assert resumed["state"]["story"]["world"]["image"] == filename
+    assert client.get(f"/threads/{resumed['thread_id']}/world/image").content == data
+
+
+def test_generate_world_image_reports_save_warning(client, storyteller, saved_cast, provider):
+    thread_id = _resume(client, saved_cast.story_id)
+    storyteller._auto_save = lambda *args, **kwargs: "Autosave failed"
+    response = client.post(f"/threads/{thread_id}/world/image/generate")
+    assert response.status_code == 200
+    assert response.json()["save_warning"] == "Autosave failed"
+
+
+@pytest.mark.parametrize("description", ["Unknown", "  ", ""])
+def test_generate_world_image_requires_description(client, storyteller, provider, description):
+    story = Story(title="Beta", world=World(name="Eldoria", description=description))
+    messages = [HumanMessage(content="hi"), AIMessage(content="Welcome.")]
+    persistence.save_story(story, messages, "story", "old-thread", storyteller.saves_dir)
+    thread_id = _resume(client, story.story_id)
+    response = client.post(f"/threads/{thread_id}/world/image/generate")
+    assert response.status_code == 422
+    assert provider.calls == []
+
+
+def test_generate_world_image_prerequisites_skip_provider(
+    app, client, storyteller, saved_cast, provider
+):
+    thread_id = _resume(client, saved_cast.story_id)
+    url = f"/threads/{thread_id}/world/image/generate"
+    assert client.post("/threads/missing/world/image/generate").status_code == 404
+    empty_thread = client.post("/threads").json()["thread_id"]
+    assert client.post(f"/threads/{empty_thread}/world/image/generate").status_code == 404
+
+    lock = asyncio.Lock()
+    asyncio.run(lock.acquire())
+    app.state.thread_locks[thread_id] = lock
+    assert client.post(url).status_code == 409
+    lock.release()
+
+    storyteller.saves_dir = None
+    assert client.post(url).status_code == 409
+    storyteller.saves_dir = Path(storyteller.config.saves_dir)
+    storyteller.config = storyteller.config.model_copy(update={"image_generation": None})
+    assert client.post(url).status_code == 409
+    assert provider.calls == []
+
+
+@pytest.mark.parametrize(
+    ("result", "status"),
+    [
+        (ImageProviderError("boom"), 502),
+        (ImageTimeoutError("slow"), 504),
+        (InvalidImageResult("bad"), 502),
+        (b"not an image", 502),
+    ],
+    ids=["provider", "timeout", "invalid-result", "invalid-image"],
+)
+def test_generate_world_image_failure_preserves_attachment(
+    app, client, storyteller, saved_cast, provider, result, status
+):
+    provider.results = [result]
+    thread_id = _resume(client, saved_cast.story_id)
+    response = client.post(f"/threads/{thread_id}/world/image/generate")
+    assert response.status_code == status
+    state = client.get(f"/threads/{thread_id}/state").json()["story"]
+    assert state["world"]["image"] == "eldoria.png"
+    assert not app.state.thread_locks[thread_id].locked()
+    assert not (storyteller.saves_dir / f"{saved_cast.story_id}.images").exists()
+
+
+def test_generate_world_image_storage_failure_preserves_attachment(
+    app, client, saved_cast, provider, monkeypatch
+):
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("app.images.save_image", fail)
+    thread_id = _resume(client, saved_cast.story_id)
+    response = client.post(f"/threads/{thread_id}/world/image/generate")
+    assert response.status_code == 500
+    state = client.get(f"/threads/{thread_id}/state").json()["story"]
+    assert state["world"]["image"] == "eldoria.png"
     assert not app.state.thread_locks[thread_id].locked()

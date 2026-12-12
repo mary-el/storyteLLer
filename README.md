@@ -104,6 +104,7 @@ A FastAPI wrapper around `Storyteller.init` / `tell` / `load` / `update_story`. 
 | `POST` | `/threads/{thread_id}/rewind` | Drop a user message and everything after it; body `{"user_message_id": "..."}`; returns the truncated thread state and does not narrate |
 | `PATCH` | `/threads/{thread_id}/world` | Replace the world and its locked fields |
 | `PUT`, `GET`, `DELETE` | `/threads/{thread_id}/world/image` | Upload, fetch, or clear the world image |
+| `POST` | `/threads/{thread_id}/world/image/generate` | Generate and attach a world image from the saved description |
 | `POST` | `/threads/{thread_id}/characters` | Append a character; the server assigns `object_id` |
 | `PATCH` | `/threads/{thread_id}/characters/{object_id}` | Replace one character and its locked fields |
 | `PUT`, `GET`, `DELETE` | `/threads/{thread_id}/characters/{object_id}/image` | Upload, fetch, or clear a character image |
@@ -124,6 +125,17 @@ Thread state includes the active wizard transcript while world setup is paused. 
 World and character patches replace the editable text fields (omitted fields use schema defaults) and write the save file. The optional `image` filename in story state is preserved by text edits.
 
 Image uploads take a single multipart `file` and return the updated thread state. They accept still PNG, JPEG, and WebP files up to 10 MiB and 20 megapixels. Files go in `<saves_dir>/<story_id>.images/` under content-based filenames, and replacing an attachment keeps the previous file. Copy the image folder with the JSON file when moving a story.
+
+`POST /threads/{thread_id}/world/image/generate` takes no body. It builds the `world_prompt` from every saved world text field (`name`, `description`, `history`, and so on, skipping blank or `Unknown` ones; the description must be set), asks the image model for one image, and attaches it like an upload. It needs `image_generation` configured and a save directory, with `OPENAI_API_KEY` in the environment. It returns the updated thread state, including any `save_warning`, and keeps the previous file when regenerating. Errors leave the current attachment unchanged and release the thread lock:
+
+| Status | Cause |
+| --- | --- |
+| `404` | Thread or world not found |
+| `409` | Another write or turn is in progress, a chat step is pending, generation is not configured, or there is no save directory |
+| `422` | The world description is blank or `Unknown` |
+| `502` | The image provider failed or returned an invalid image |
+| `504` | The provider did not respond within 180 seconds |
+| `500` | The image file could not be written |
 
 Fetching an image returns its bytes with the matching image media type, or `404` if the attachment is unavailable. Clearing an image sets the reference to `null`, keeps the file on disk, and returns the updated thread state. Repeated clears succeed.
 

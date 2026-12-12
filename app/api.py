@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, AsyncGenerator, AsyncIterator, Optional
 
@@ -21,7 +22,7 @@ from python_multipart.exceptions import MultipartParseError
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from app import images, persistence
+from app import image_generation, images, persistence
 from app.graph import Storyteller
 from app.state.schemas import Character, Story, World, coerce_story
 from app.utils import logger
@@ -272,6 +273,33 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
             warning = await st.update_story(story, user_id, thread_id)
             return await require_state(st, user_id, thread_id, save_warning=warning)
 
+    async def generate_image(
+        st: Storyteller,
+        user_id: str,
+        thread_id: str,
+        generate: Callable[[Story], Awaitable[Story]],
+    ) -> dict:
+        """Generate and attach an image while holding the thread's edit lock."""
+        async with editable_story(st, user_id, thread_id) as story:
+            try:
+                updated = await generate(story)
+            except image_generation.ImageGenerationUnavailable as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            except image_generation.MissingImageDescription as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            except image_generation.ImageTimeoutError:
+                raise HTTPException(status_code=504, detail="Image generation timed out.") from None
+            except image_generation.ImageGenerationError as exc:
+                logger.error(f"Image generation failed: {exc}")
+                raise HTTPException(
+                    status_code=502, detail="Image generation failed. Try again later."
+                ) from None
+            except OSError as exc:
+                logger.error(f"Could not save generated image: {exc}")
+                raise HTTPException(status_code=500, detail="Could not save image.") from None
+            warning = await st.update_story(updated, user_id, thread_id)
+            return await require_state(st, user_id, thread_id, save_warning=warning)
+
     async def read_image(
         st: Storyteller, user_id: str, thread_id: str, object_id: str | None = None
     ) -> FileResponse:
@@ -481,6 +509,16 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         x_user_id: UserIdHeader = "1",
     ) -> dict:
         return await attach_image(st, x_user_id, thread_id, file, object_id)
+
+    @app.post(
+        "/threads/{thread_id}/world/image/generate",
+        response_model=UpdatedThreadState,
+        response_model_exclude_unset=True,
+    )
+    async def generate_world_image(
+        thread_id: str, st: StorytellerDep, x_user_id: UserIdHeader = "1"
+    ) -> dict:
+        return await generate_image(st, x_user_id, thread_id, st.generate_world_image)
 
     @app.get("/threads/{thread_id}/world/image", response_class=FileResponse)
     async def read_world_image(

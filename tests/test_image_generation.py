@@ -70,6 +70,12 @@ def test_provider_and_timeout_errors_are_distinct():
         gen(client=FakeClient(error=openai.APIConnectionError(request=request)))
 
 
-def test_compose_prompt_formats_placeholder():
-    result = ig.compose_prompt("Draw: {world}", world="A {tall} tower")
-    assert result == "Draw: A {tall} tower"
+def test_overall_deadline_maps_to_timeout(monkeypatch):
+    class SlowImages:
+        async def generate(self, **kwargs):
+            await asyncio.sleep(5)
+
+    monkeypatch.setattr(ig, "REQUEST_TIMEOUT_SECONDS", 0.01)
+    client = SimpleNamespace(images=SlowImages())
+    with pytest.raises(ig.ImageTimeoutError):
+        gen(client=client)
