@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from app import image_generation, images
 from app.state.schemas import Character, CharacterObject, Story, World, coerce_story
-from app.ui_images import render_saved_image
+from app.ui_images import render_image_download, render_saved_image
 
 
 def _config() -> dict:
@@ -187,21 +187,27 @@ def _render_world(story: Story, disabled: bool) -> None:
     st.subheader(f"World: {world.name}")
     with st.form("world_form", border=True):
         edit = _edit_fields(story.story_id, world, story.world_locked_fields, "world", disabled)
-        if edit is None:
-            return
-        if edit["action"] == "generate":
+        if edit is not None and edit["action"] == "generate":
             _generate_and_attach(
                 st.session_state.storyteller.generate_world_image(story),
                 "World image generated",
                 edit["image_revision"],
             )
-            return
-        edited = World(**edit["values"])
-        _save(
-            story.model_copy(update={"world": edited, "world_locked_fields": edit["locked"]}),
-            "World saved",
-            image_revision=edit["image_revision"],
-        )
+        elif edit is not None:
+            edited = World(**edit["values"])
+            _save(
+                story.model_copy(update={"world": edited, "world_locked_fields": edit["locked"]}),
+                "World saved",
+                image_revision=edit["image_revision"],
+            )
+    # Download buttons are not allowed inside forms, so this sits just below the form.
+    render_image_download(
+        st.session_state.storyteller.saves_dir,
+        story.story_id,
+        world.image,
+        world.name,
+        key="download_world_image",
+    )
 
 
 _PENDING_DELETE = "pending_character_delete"
@@ -271,6 +277,13 @@ def _render_characters(story: Story, disabled: bool) -> None:
                         )
                         target.character.image = character.image
                     _save(updated, f"{character.name} saved", image_revision=edit["image_revision"])
+            render_image_download(
+                st.session_state.storyteller.saves_dir,
+                story.story_id,
+                co.character.image,
+                co.character.name,
+                key=f"download_image_{co.object_id}",
+            )
             _delete_character(story, co, disabled)
 
 

@@ -422,3 +422,28 @@ def test_generate_character_image_targets_one_character(storyteller, tmp_path, m
     _, prompt = calls[0]
     assert "Appearance: Green-eyed" in prompt
     assert "Odysseus" not in prompt
+
+
+def test_download_button_serves_saved_image(storyteller, tmp_path):
+    storyteller.saves_dir = tmp_path
+    story = Story(
+        world=World(name="New Ithaca"),
+        characters=[CharacterObject(character=Character(name="Odysseus"))],
+    )
+    _load(storyteller, story)
+    at = _app(storyteller).run()
+    assert not at.get("download_button")
+
+    at.file_uploader[0].upload("world.png", _png(), "image/png")
+    at.button[0].click().run()
+    assert not at.exception
+
+    buttons = at.get("download_button")
+    assert [button.proto.label for button in buttons] == ["Download image"]
+    filename = _current(storyteller).world.image
+    assert images.read_image(tmp_path, story.story_id, filename) == (_png(), "image/png")
+
+
+def test_read_image_missing_returns_none(tmp_path):
+    assert images.read_image(tmp_path, "story", "0" * 64 + ".png") is None
+    assert images.read_image(tmp_path, "story", "../escape.png") is None

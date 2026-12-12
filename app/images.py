@@ -77,6 +77,17 @@ def save_image(saves_dir: Path, story_id: str, data: bytes) -> str:
     return filename
 
 
+def read_image(saves_dir: Path, story_id: str, filename: str) -> tuple[bytes, str] | None:
+    """Return an attachment's bytes and media type, or None if unavailable."""
+    asset = find_image(saves_dir, story_id, filename)
+    if asset is None:
+        return None
+    try:
+        return asset[0].read_bytes(), asset[1]
+    except OSError:
+        return None
+
+
 def find_image(saves_dir: Path, story_id: str, filename: str) -> tuple[Path, str] | None:
     """Resolve an attachment stored under its generated filename."""
     digest, _, extension = filename.rpartition(".")
