@@ -7,7 +7,7 @@ import asyncio
 import streamlit as st
 from pydantic import BaseModel
 
-from app import images
+from app import image_generation, images
 from app.state.schemas import Character, CharacterObject, Story, World, coerce_story
 from app.ui_images import render_saved_image
 
@@ -85,11 +85,16 @@ def _edit_fields(
     locked: list[str],
     prefix: str,
     disabled: bool,
-) -> tuple[dict, list[str], str | None] | None:
-    """Render a form's fields and return the submitted edit once the image is ready."""
+) -> dict | None:
+    """Render a form's fields and return the requested action once ready.
+
+    Returns a ``{"action": "save", ...}`` or ``{"action": "generate", ...}`` mapping,
+    or ``None`` when nothing is submitted or the edit could not be prepared.
+    """
     values, locked = _model_fields(record, locked, prefix, disabled)
     saves_dir = st.session_state.storyteller.saves_dir
     image_disabled = disabled or saves_dir is None
+    generation_enabled = st.session_state.storyteller.config.image_generation is not None
     label = "world" if isinstance(record, World) else "character"
     revision_key = f"image:{st.session_state.thread_id}:{story_id}:{label}:{prefix}"
     widget_key = f"{revision_key}:{st.session_state.get(revision_key, 0)}"
@@ -108,6 +113,12 @@ def _edit_fields(
     clear = record.image is not None and st.session_state.get(clear_key) == record.image
     with st.container(horizontal=True):
         submitted = st.form_submit_button(f"Save {label}", disabled=disabled, type="primary")
+        generate = st.form_submit_button(
+            "Generate image",
+            key=f"{widget_key}:generate-button",
+            disabled=image_disabled or not generation_enabled,
+            help="Generation uses the last saved description.",
+        )
         if record.image is not None:
             st.form_submit_button(
                 "Undo clear" if clear else "Clear image",
@@ -118,12 +129,18 @@ def _edit_fields(
             )
     if clear:
         st.caption("Image will be cleared when you save.")
+
+    if generate and not disabled:
+        if upload is not None or clear:
+            st.error("Resolve the staged image upload or clear before generating.")
+            return None
+        return {"action": "generate", "image_revision": revision_key}
     if not submitted or disabled:
         return None
 
     values["image"] = record.image
     if saves_dir is None or (upload is None and not clear):
-        return values, locked, None
+        return {"action": "save", "values": values, "locked": locked, "image_revision": None}
     if clear and upload is not None:
         st.error("Choose a replacement or clear the saved image.")
         return None
@@ -142,7 +159,24 @@ def _edit_fields(
         except OSError:
             st.error("Could not save the image. Try saving again.")
             return None
-    return values, locked, revision_key
+    return {"action": "save", "values": values, "locked": locked, "image_revision": revision_key}
+
+
+def _generate_and_attach(coro, success_message: str, revision_key: str) -> None:
+    """Run a Storyteller image generation coroutine and attach the result, or show an error."""
+    try:
+        with st.spinner("Generating image…"):
+            updated = asyncio.run(coro)
+    except image_generation.MissingImageDescription:
+        st.error("Add a description and save it before generating an image.")
+    except image_generation.ImageTimeoutError:
+        st.error("Image generation timed out. Try again.")
+    except image_generation.ImageGenerationError as exc:
+        st.error(str(exc) or "Image generation failed. Try again.")
+    except OSError:
+        st.error("Could not save the generated image. Try again.")
+    else:
+        _save(updated, success_message, image_revision=revision_key)
 
 
 def _render_world(story: Story, disabled: bool) -> None:
@@ -151,14 +185,21 @@ def _render_world(story: Story, disabled: bool) -> None:
     st.subheader(f"World: {world.name}")
     with st.form("world_form", border=True):
         edit = _edit_fields(story.story_id, world, story.world_locked_fields, "world", disabled)
-        if edit is not None:
-            values, locked, image_revision = edit
-            edited = World(**values)
-            _save(
-                story.model_copy(update={"world": edited, "world_locked_fields": locked}),
-                "World saved",
-                image_revision=image_revision,
+        if edit is None:
+            return
+        if edit["action"] == "generate":
+            _generate_and_attach(
+                st.session_state.storyteller.generate_world_image(story),
+                "World image generated",
+                edit["image_revision"],
             )
+            return
+        edited = World(**edit["values"])
+        _save(
+            story.model_copy(update={"world": edited, "world_locked_fields": edit["locked"]}),
+            "World saved",
+            image_revision=edit["image_revision"],
+        )
 
 
 _PENDING_DELETE = "pending_character_delete"
@@ -213,16 +254,21 @@ def _render_characters(story: Story, disabled: bool) -> None:
                 edit = _edit_fields(
                     story.story_id, co.character, co.locked_fields, co.object_id, disabled
                 )
-                if edit is not None:
-                    values, locked, image_revision = edit
-                    character = Character(**values)
-                    updated = story.update_character(co.object_id, character, locked)
-                    if image_revision is not None:
+                if edit is not None and edit["action"] == "generate":
+                    _generate_and_attach(
+                        st.session_state.storyteller.generate_character_image(story, co.object_id),
+                        f"{co.character.name} image generated",
+                        edit["image_revision"],
+                    )
+                elif edit is not None:
+                    character = Character(**edit["values"])
+                    updated = story.update_character(co.object_id, character, edit["locked"])
+                    if edit["image_revision"] is not None:
                         target = next(
                             entry for entry in updated.characters if entry.object_id == co.object_id
                         )
                         target.character.image = character.image
-                    _save(updated, f"{character.name} saved", image_revision=image_revision)
+                    _save(updated, f"{character.name} saved", image_revision=edit["image_revision"])
             _delete_character(story, co, disabled)
 
 

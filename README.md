@@ -88,6 +88,8 @@ World creation starts automatically on first load (same bootstrap as the CLI). S
 
 Choose a PNG, JPEG, or WebP file in the world or character form to add or replace its image. Click **Clear image** to stage removal or **Undo clear** to keep the attachment. **Save world** or **Save character** applies the image change along with your text and lock edits. Clearing keeps the file on disk.
 
+Click **Generate image** to create an illustration from the last saved description (the world `description` or a character `appearance`); unsaved text in the form is not used. The button needs `image_generation` configured and a save directory, and it is disabled while the world wizard is paused. Resolve a staged upload or clear before generating. A generation error keeps the current attachment and your draft edits.
+
 **HTTP API**
 
 ```bash

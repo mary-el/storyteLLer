@@ -1,12 +1,14 @@
 import asyncio
+from hashlib import sha256
 from io import BytesIO
 
 import pytest
 from PIL import Image
 from streamlit.testing.v1 import AppTest
 
-from app import images, persistence
+from app import image_generation, images, persistence
 from app.config import load_app_config
+from app.config.schema import ImageGenerationConfig
 from app.graph import Storyteller
 from app.state.schemas import Character, CharacterObject, Story, World
 
@@ -308,3 +310,115 @@ def test_cancel_delete_keeps_character(storyteller):
     assert [c.object_id for c in _current(storyteller).characters] == ["hero", "witch"]
     assert not any(c.value == "Delete Circe?" for c in at.caption)
     assert any(b.key == "delete_witch" for b in at.button)
+
+
+def _enable_generation(storyteller, monkeypatch, *results):
+    """Turn on generation with a stubbed provider and record the prompts it receives."""
+    calls: list[tuple[str, str]] = []
+    queue = list(results) or [_png("green")]
+
+    async def fake_generate(*, model, prompt, client=None):
+        calls.append((model, prompt))
+        result = queue[min(len(calls), len(queue)) - 1]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(image_generation, "generate_image", fake_generate)
+    storyteller.config = storyteller.config.model_copy(
+        update={"image_generation": ImageGenerationConfig(model="image-model")}
+    )
+    return calls
+
+
+def _generate_story() -> Story:
+    return Story(
+        world=World(name="Ithaca", description="Rocky island"),
+        characters=[
+            CharacterObject(
+                object_id="hero",
+                character=Character(name="Odysseus", appearance="Weathered sailor"),
+            )
+        ],
+    )
+
+
+def test_generate_button_disabled_without_generation_or_storage(storyteller):
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()  # saves_dir is None in the fixture
+    assert all(button.disabled for button in at.button if button.label == "Generate image")
+
+
+def test_generate_world_image_attaches_and_refreshes_preview(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    calls = _enable_generation(storyteller, monkeypatch)
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+
+    generate = next(b for b in at.button if b.label == "Generate image")
+    assert not generate.disabled
+    assert generate.help == "Generation uses the last saved description."
+    generate.click().run()
+    assert not at.exception
+    assert not at.error
+
+    world = _current(storyteller).world
+    assert world.image == f"{sha256(_png('green')).hexdigest()}.png"
+    assert world.name == "Ithaca"
+    assert at.get("imgs")
+    model, prompt = calls[0]
+    assert model == "image-model"
+    assert "Description: Rocky island" in prompt
+    saved = persistence.load_story(tmp_path / f"{_current(storyteller).story_id}.json")["story"]
+    assert saved["world"]["image"] == world.image
+
+
+def test_generate_world_image_keeps_draft_and_attachment_on_error(
+    storyteller, tmp_path, monkeypatch
+):
+    storyteller.saves_dir = tmp_path
+    story = _story()  # world image is "ithaca.png"
+    _enable_generation(storyteller, monkeypatch, image_generation.ImageProviderError("boom"))
+    _load(storyteller, story)
+    at = _app(storyteller).run()
+
+    at.text_input[0].set_value("Draft Ithaca")
+    next(b for b in at.button if b.label == "Generate image").click().run()
+    assert at.error and not at.exception
+    assert at.text_input[0].value == "Draft Ithaca"
+    assert _current(storyteller).world.image == "ithaca.png"
+    assert not list(tmp_path.glob("*.json"))
+
+
+def test_generate_conflicts_with_staged_upload(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    calls = _enable_generation(storyteller, monkeypatch)
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+
+    at.file_uploader[0].upload("world.png", _png(), "image/png")
+    next(b for b in at.button if b.label == "Generate image").click().run()
+    assert any("Resolve the staged image" in e.value for e in at.error)
+    assert not at.exception
+    assert calls == []
+    assert _current(storyteller).world.image is None
+
+
+def test_generate_character_image_targets_one_character(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    calls = _enable_generation(storyteller, monkeypatch)
+    story = _generate_story().add_character(Character(name="Circe", appearance="Green-eyed"))
+    _load(storyteller, story)
+    at = _app(storyteller).run()
+
+    buttons = [b for b in at.button if b.label == "Generate image"]
+    # Index 0 is the world form; index 2 is the second character's form.
+    buttons[2].click().run()
+    assert not at.exception and not at.error
+
+    updated = _current(storyteller)
+    assert updated.characters[0].character.image is None
+    assert updated.characters[1].character.image == f"{sha256(_png('green')).hexdigest()}.png"
+    _, prompt = calls[0]
+    assert "Appearance: Green-eyed" in prompt
+    assert "Odysseus" not in prompt
