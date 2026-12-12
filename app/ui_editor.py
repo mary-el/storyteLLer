@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from app import image_generation, images
 from app.state.schemas import Character, CharacterObject, Story, World, coerce_story
-from app.ui_images import render_image_download, render_saved_image
+from app.ui_images import render_downloadable_image
 
 
 def _config() -> dict:
@@ -98,7 +98,9 @@ def _edit_fields(
     revision_key = f"image:{st.session_state.thread_id}:{story_id}:{label}:{prefix}"
     widget_key = f"{revision_key}:{st.session_state.get(revision_key, 0)}"
 
-    if record.image is not None and not render_saved_image(saves_dir, story_id, record.image):
+    if record.image is not None and not render_downloadable_image(
+        saves_dir, story_id, record.image, record.name
+    ):
         st.caption("Saved image unavailable.")
     upload = st.file_uploader(
         f"{label.capitalize()} image",
@@ -200,14 +202,6 @@ def _render_world(story: Story, disabled: bool) -> None:
                 "World saved",
                 image_revision=edit["image_revision"],
             )
-    # Download buttons are not allowed inside forms, so this sits just below the form.
-    render_image_download(
-        st.session_state.storyteller.saves_dir,
-        story.story_id,
-        world.image,
-        world.name,
-        key="download_world_image",
-    )
 
 
 _PENDING_DELETE = "pending_character_delete"
@@ -277,13 +271,6 @@ def _render_characters(story: Story, disabled: bool) -> None:
                         )
                         target.character.image = character.image
                     _save(updated, f"{character.name} saved", image_revision=edit["image_revision"])
-            render_image_download(
-                st.session_state.storyteller.saves_dir,
-                story.story_id,
-                co.character.image,
-                co.character.name,
-                key=f"download_image_{co.object_id}",
-            )
             _delete_character(story, co, disabled)
 
 

@@ -123,7 +123,7 @@ def test_world_image_replace_and_clear_persists(storyteller, tmp_path):
         at.file_uploader[0].upload("world.png", _png(color), "image/png")
         at.button[0].click().run()
         assert not at.exception
-        assert at.get("imgs")
+        assert at.get("iframe")
         assert at.file_uploader[0].value is None
 
     save_path = tmp_path / f"{story.story_id}.json"
@@ -135,10 +135,10 @@ def test_world_image_replace_and_clear_persists(storyteller, tmp_path):
 
     asyncio.run(storyteller.load(save, "1", "t1"))
     at = _app(storyteller).run()
-    assert at.get("imgs")
+    assert at.get("iframe")
     at.text_input[0].set_value("New Ithaca")
     next(button for button in at.button if button.label == "Clear image").click().run()
-    assert at.get("imgs")
+    assert at.get("iframe")
     assert _current(storyteller).world == World(name="Ithaca", image=filename)
     assert at.text_input[0].value == "New Ithaca"
     next(button for button in at.button if button.label == "Undo clear").click().run()
@@ -147,7 +147,7 @@ def test_world_image_replace_and_clear_persists(storyteller, tmp_path):
 
     next(button for button in at.button if button.label == "Clear image").click().run()
     at.button[0].click().run()
-    assert not at.get("imgs")
+    assert not at.get("iframe")
     assert persistence.load_story(save_path)["story"]["world"]["image"] is None
     assert path.exists()
 
@@ -365,7 +365,7 @@ def test_generate_world_image_attaches_and_refreshes_preview(storyteller, tmp_pa
     world = _current(storyteller).world
     assert world.image == f"{sha256(_png('green')).hexdigest()}.png"
     assert world.name == "Ithaca"
-    assert at.get("imgs")
+    assert at.get("iframe")
     model, prompt = calls[0]
     assert model == "image-model"
     assert "Description: Rocky island" in prompt
@@ -424,7 +424,7 @@ def test_generate_character_image_targets_one_character(storyteller, tmp_path, m
     assert "Odysseus" not in prompt
 
 
-def test_download_button_serves_saved_image(storyteller, tmp_path):
+def test_clickable_image_downloads_saved_file(storyteller, tmp_path):
     storyteller.saves_dir = tmp_path
     story = Story(
         world=World(name="New Ithaca"),
@@ -432,14 +432,17 @@ def test_download_button_serves_saved_image(storyteller, tmp_path):
     )
     _load(storyteller, story)
     at = _app(storyteller).run()
-    assert not at.get("download_button")
+    assert not at.get("iframe")
 
     at.file_uploader[0].upload("world.png", _png(), "image/png")
     at.button[0].click().run()
     assert not at.exception
 
-    buttons = at.get("download_button")
-    assert [button.proto.label for button in buttons] == ["Download image"]
+    frames = at.get("iframe")
+    assert len(frames) == 1
+    html = frames[0].proto.srcdoc
+    assert 'download="New_Ithaca.png"' in html
+    assert "data:image/png;base64," in html
     filename = _current(storyteller).world.image
     assert images.read_image(tmp_path, story.story_id, filename) == (_png(), "image/png")
 
