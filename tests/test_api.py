@@ -1011,3 +1011,42 @@ def test_generate_character_image_failure_preserves_attachment(
     story = client.get(f"/threads/{thread_id}/state").json()["story"]
     assert story["characters"][0]["character"]["image"] == "a.png"
     assert not app.state.thread_locks[thread_id].locked()
+
+
+def test_image_prompt_endpoints_return_composed_default(client, appearance_cast, provider):
+    thread_id = _resume(client, appearance_cast.story_id)
+    world = client.get(f"/threads/{thread_id}/world/image/prompt")
+    assert world.status_code == 200
+    assert "Name: Eldoria" in world.json()["prompt"]
+    character = client.get(f"/threads/{thread_id}/characters/hero/image/prompt")
+    assert character.status_code == 200
+    assert "Weathered sailor" in character.json()["prompt"]
+    assert client.get(f"/threads/{thread_id}/characters/nope/image/prompt").status_code == 404
+    assert client.get(f"/threads/{thread_id}/characters/ghost/image/prompt").status_code == 422
+    assert provider.calls == []
+
+
+def test_generate_image_uses_prompt_override_once(client, appearance_cast, provider):
+    thread_id = _resume(client, appearance_cast.story_id)
+    world_url = f"/threads/{thread_id}/world/image/generate"
+    response = client.post(world_url, json={"prompt": "A misty harbor at dawn"})
+    assert response.status_code == 200
+    assert provider.calls[-1] == ("image-model", "A misty harbor at dawn")
+
+    response = client.post(
+        f"/threads/{thread_id}/characters/ghost/image/generate", json={"prompt": "Custom"}
+    )
+    assert response.status_code == 200
+    assert provider.calls[-1] == ("image-model", "Custom")
+
+    assert client.post(world_url).status_code == 200  # no body: composed default again
+    assert provider.calls[-1][1].startswith("Create an illustration of this world")
+    assert client.post(world_url, json={}).status_code == 200
+
+
+@pytest.mark.parametrize("prompt", ["", "   "])
+def test_generate_image_blank_prompt_override_skips_provider(client, saved_cast, provider, prompt):
+    thread_id = _resume(client, saved_cast.story_id)
+    response = client.post(f"/threads/{thread_id}/world/image/generate", json={"prompt": prompt})
+    assert response.status_code == 422
+    assert provider.calls == []

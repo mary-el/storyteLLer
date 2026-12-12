@@ -106,11 +106,13 @@ A FastAPI wrapper around `Storyteller.init` / `tell` / `load` / `update_story`. 
 | `POST` | `/threads/{thread_id}/rewind` | Drop a user message and everything after it; body `{"user_message_id": "..."}`; returns the truncated thread state and does not narrate |
 | `PATCH` | `/threads/{thread_id}/world` | Replace the world and its locked fields |
 | `PUT`, `GET`, `DELETE` | `/threads/{thread_id}/world/image` | Upload, fetch, or clear the world image |
-| `POST` | `/threads/{thread_id}/world/image/generate` | Generate and attach a world image from the saved description |
+| `POST` | `/threads/{thread_id}/world/image/generate` | Generate and attach a world image from the saved description, or from an optional `{"prompt": "..."}` body |
+| `GET` | `/threads/{thread_id}/world/image/prompt` | The default prompt generation would use for the saved world |
 | `POST` | `/threads/{thread_id}/characters` | Append a character; the server assigns `object_id` |
 | `PATCH` | `/threads/{thread_id}/characters/{object_id}` | Replace one character and its locked fields |
 | `PUT`, `GET`, `DELETE` | `/threads/{thread_id}/characters/{object_id}/image` | Upload, fetch, or clear a character image |
-| `POST` | `/threads/{thread_id}/characters/{object_id}/image/generate` | Generate and attach a character portrait from the saved appearance |
+| `POST` | `/threads/{thread_id}/characters/{object_id}/image/generate` | Generate and attach a character portrait from the saved appearance, or from an optional `{"prompt": "..."}` body |
+| `GET` | `/threads/{thread_id}/characters/{object_id}/image/prompt` | The default prompt generation would use for the saved character |
 | `DELETE` | `/threads/{thread_id}/characters/{object_id}` | Remove one character |
 | `GET` | `/saves` | List saved stories, newest first |
 | `POST` | `/saves/{story_id}/resume` | Load a save into a new thread |
@@ -129,7 +131,7 @@ World and character patches replace the editable text fields (omitted fields use
 
 Image uploads take a single multipart `file` and return the updated thread state. They accept still PNG, JPEG, and WebP files up to 10 MiB and 20 megapixels. Files go in `<saves_dir>/<story_id>.images/` under content-based filenames, and replacing an attachment keeps the previous file. Copy the image folder with the JSON file when moving a story.
 
-`POST /threads/{thread_id}/world/image/generate` takes no body. It builds the `world_prompt` from every saved world text field (`name`, `description`, `history`, and so on, skipping blank or `Unknown` ones; the description must be set), asks the image model for one image, and attaches it like an upload. It needs `image_generation` configured and a save directory, with `OPENAI_API_KEY` in the environment. It returns the updated thread state, including any `save_warning`, and keeps the previous file when regenerating. Errors leave the current attachment unchanged and release the thread lock:
+`POST /threads/{thread_id}/world/image/generate` takes an optional body `{"prompt": "..."}`. Without it, it builds the `world_prompt` from every saved world text field (`name`, `description`, `history`, and so on, skipping blank or `Unknown` ones; the description must be set), asks the image model for one image, and attaches it like an upload. It needs `image_generation` configured and a save directory, with `OPENAI_API_KEY` in the environment. It returns the updated thread state, including any `save_warning`, and keeps the previous file when regenerating. A supplied `prompt` replaces the composed prompt for that request only; it is sent as written, is not stored, and a blank one returns `422` without calling the provider. Fetch the composed default with the matching `GET .../image/prompt` route to prefill an editor. Errors leave the current attachment unchanged and release the thread lock:
 
 `POST /threads/{thread_id}/characters/{object_id}/image/generate` works the same way for one character. It uses `character_prompt` with that character's saved text fields, requires an `appearance`, and changes only that character's image. Unknown characters return `404` and a blank or `Unknown` appearance returns `422`; both skip the provider.
 

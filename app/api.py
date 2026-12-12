@@ -59,6 +59,17 @@ class RewindRequest(BaseModel):
     user_message_id: str = Field(min_length=1)
 
 
+class ImageGenerateRequest(BaseModel):
+    prompt: str | None = Field(
+        None,
+        description="Replaces the composed prompt for this generation only. Not saved.",
+    )
+
+
+class ImagePrompt(BaseModel):
+    prompt: str
+
+
 class ChatMessage(BaseModel):
     role: str
     content: str
@@ -272,17 +283,34 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
             warning = await st.update_story(story, user_id, thread_id)
             return await require_state(st, user_id, thread_id, save_warning=warning)
 
-    async def generate_image(
+    async def image_prompt(
         st: Storyteller, user_id: str, thread_id: str, object_id: str | None = None
+    ) -> dict:
+        """Return the default prompt that generation would use for the saved description."""
+        story = _story_with_world(await require_state(st, user_id, thread_id))
+        target = _image_target(story, object_id)
+        try:
+            return {"prompt": st.compose_image_prompt(target)}
+        except image_generation.ImageGenerationUnavailable as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except image_generation.MissingImageDescription as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    async def generate_image(
+        st: Storyteller,
+        user_id: str,
+        thread_id: str,
+        object_id: str | None = None,
+        prompt: str | None = None,
     ) -> dict:
         """Generate and attach a world or character image while holding the edit lock."""
         async with editable_story(st, user_id, thread_id) as story:
             _image_target(story, object_id)  # 404 before any generation
             try:
                 if object_id is None:
-                    updated = await st.generate_world_image(story)
+                    updated = await st.generate_world_image(story, prompt=prompt)
                 else:
-                    updated = await st.generate_character_image(story, object_id)
+                    updated = await st.generate_character_image(story, object_id, prompt=prompt)
             except image_generation.ImageGenerationUnavailable as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
             except image_generation.MissingImageDescription as exc:
@@ -516,9 +544,24 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         response_model_exclude_unset=True,
     )
     async def generate_world_image(
+        thread_id: str,
+        st: StorytellerDep,
+        x_user_id: UserIdHeader = "1",
+        body: ImageGenerateRequest | None = None,
+    ) -> dict:
+        return await generate_image(st, x_user_id, thread_id, prompt=body.prompt if body else None)
+
+    @app.get("/threads/{thread_id}/world/image/prompt", response_model=ImagePrompt)
+    async def read_world_image_prompt(
         thread_id: str, st: StorytellerDep, x_user_id: UserIdHeader = "1"
     ) -> dict:
-        return await generate_image(st, x_user_id, thread_id)
+        return await image_prompt(st, x_user_id, thread_id)
+
+    @app.get("/threads/{thread_id}/characters/{object_id}/image/prompt", response_model=ImagePrompt)
+    async def read_character_image_prompt(
+        thread_id: str, object_id: str, st: StorytellerDep, x_user_id: UserIdHeader = "1"
+    ) -> dict:
+        return await image_prompt(st, x_user_id, thread_id, object_id)
 
     @app.post(
         "/threads/{thread_id}/characters/{object_id}/image/generate",
@@ -526,9 +569,15 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         response_model_exclude_unset=True,
     )
     async def generate_character_image(
-        thread_id: str, object_id: str, st: StorytellerDep, x_user_id: UserIdHeader = "1"
+        thread_id: str,
+        object_id: str,
+        st: StorytellerDep,
+        x_user_id: UserIdHeader = "1",
+        body: ImageGenerateRequest | None = None,
     ) -> dict:
-        return await generate_image(st, x_user_id, thread_id, object_id)
+        return await generate_image(
+            st, x_user_id, thread_id, object_id, prompt=body.prompt if body else None
+        )
 
     @app.get("/threads/{thread_id}/world/image", response_class=FileResponse)
     async def read_world_image(

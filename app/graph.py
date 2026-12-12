@@ -250,13 +250,8 @@ class Storyteller:
         """Apply a manual edit and return any save warning."""
         return await self._update_and_save(_thread_config(user_id, thread_id), {"story": story})
 
-    async def _generate_image_file(self, story_id: str, subject: World | Character) -> str:
-        """Generate one image for `subject` and store it, returning the attachment filename.
-
-        Checks prerequisites before any provider call. Raises ImageGenerationError
-        subclasses for unavailable configuration, a missing description, or provider
-        and output failures. OSError propagates when the file cannot be written.
-        """
+    def _image_settings(self):
+        """Return the image generation settings, or raise when generation is unavailable."""
         settings = self.config.image_generation
         if settings is None:
             raise image_generation.ImageGenerationUnavailable("Image generation is not enabled.")
@@ -264,6 +259,16 @@ class Storyteller:
             raise image_generation.ImageGenerationUnavailable(
                 "Image generation requires a save directory."
             )
+        return settings
+
+    def compose_image_prompt(self, subject: World | Character) -> str:
+        """Return the default prompt used to generate an image of `subject`.
+
+        Raises ImageGenerationUnavailable when generation is not configured or the
+        configured template is invalid, and MissingImageDescription when `subject`
+        has no description to draw from.
+        """
+        settings = self._image_settings()
         description = subject.image_description()
         if description is None:
             raise image_generation.MissingImageDescription(
@@ -271,29 +276,47 @@ class Storyteller:
             )
         kind = type(subject).__name__.lower()  # "world" or "character"
         try:
-            prompt = getattr(settings, f"{kind}_prompt").format(**{kind: description})
+            return getattr(settings, f"{kind}_prompt").format(**{kind: description})
         except (KeyError, IndexError, ValueError) as exc:
             raise image_generation.ImageGenerationUnavailable(
                 f"Invalid image_generation.{kind}_prompt: {exc}"
             ) from exc
+
+    async def _generate_image_file(
+        self, story_id: str, subject: World | Character, prompt: str | None = None
+    ) -> str:
+        """Generate one image for `subject` and store it, returning the attachment filename.
+
+        `prompt` replaces the composed prompt for this generation only and is used as
+        given. Checks prerequisites before any provider call. Raises ImageGenerationError
+        subclasses for unavailable configuration, a missing description or prompt, or
+        provider and output failures. OSError propagates when the file cannot be written.
+        """
+        settings = self._image_settings()
+        if prompt is None:
+            prompt = self.compose_image_prompt(subject)
+        elif not prompt.strip():
+            raise image_generation.MissingImageDescription("Enter a prompt before generating.")
         data = await image_generation.generate_image(model=settings.model, prompt=prompt)
         try:
             return await asyncio.to_thread(images.save_image, self.saves_dir, story_id, data)
         except images.InvalidImage as exc:
             raise image_generation.InvalidImageResult(str(exc)) from exc
 
-    async def generate_world_image(self, story: Story) -> Story:
+    async def generate_world_image(self, story: Story, *, prompt: str | None = None) -> Story:
         """Return a copy of `story` whose world has a newly generated image attached.
 
         The caller applies it with `update_story` and handles any save warning.
         """
         if story.world is None:
             raise ValueError("Story has no world.")
-        filename = await self._generate_image_file(story.story_id, story.world)
+        filename = await self._generate_image_file(story.story_id, story.world, prompt)
         world = story.world.model_copy(update={"image": filename})
         return story.model_copy(update={"world": world})
 
-    async def generate_character_image(self, story: Story, object_id: str) -> Story:
+    async def generate_character_image(
+        self, story: Story, object_id: str, *, prompt: str | None = None
+    ) -> Story:
         """Return a copy of `story` with a generated image on one character.
 
         Raises KeyError for an unknown `object_id`. Other characters are unchanged.
@@ -301,7 +324,7 @@ class Storyteller:
         entry = next((c for c in story.characters if c.object_id == object_id), None)
         if entry is None:
             raise KeyError(object_id)
-        filename = await self._generate_image_file(story.story_id, entry.character)
+        filename = await self._generate_image_file(story.story_id, entry.character, prompt)
         character = entry.character.model_copy(update={"image": filename})
         updated = entry.model_copy(update={"character": character})
         return story.model_copy(
