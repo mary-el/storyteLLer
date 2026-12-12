@@ -424,6 +424,90 @@ def test_generate_character_image_targets_one_character(storyteller, tmp_path, m
     assert "Odysseus" not in prompt
 
 
+def _prompt_area(at):
+    return next(t for t in at.text_area if t.label == "Prompt for the next generated image")
+
+
+def test_prompt_editor_is_prefilled_and_hidden_without_generation(storyteller, tmp_path):
+    storyteller.saves_dir = tmp_path
+    storyteller.config = storyteller.config.model_copy(update={"image_generation": None})
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+    assert not [t for t in at.text_area if t.label.startswith("Prompt for")]
+    storyteller.saves_dir = None
+    storyteller.config = storyteller.config.model_copy(
+        update={"image_generation": ImageGenerationConfig(model="image-model")}
+    )
+    at = _app(storyteller).run()  # generation on, but nowhere to store the result
+    assert not [t for t in at.text_area if t.label.startswith("Prompt for")]
+
+
+def test_prompt_editor_prefills_default_and_generates_with_it(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    calls = _enable_generation(storyteller, monkeypatch)
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+
+    default = _prompt_area(at).value
+    assert "Description: Rocky island" in default
+    next(b for b in at.button if b.label == "Generate image").click().run()
+    assert calls == [("image-model", default)]
+
+
+def test_prompt_editor_custom_prompt_is_one_shot_and_not_saved(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    calls = _enable_generation(storyteller, monkeypatch)
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+
+    _prompt_area(at).set_value("A stormy harbor")
+    next(b for b in at.button if b.label == "Generate image").click().run()
+    assert not at.exception and not at.error
+    assert calls == [("image-model", "A stormy harbor")]
+    assert _current(storyteller).world.description == "Rocky island"
+    assert "A stormy harbor" not in str(_current(storyteller).model_dump())
+
+
+def test_prompt_editor_reset_restores_default(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    _enable_generation(storyteller, monkeypatch)
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+    default = _prompt_area(at).value
+
+    _prompt_area(at).set_value("Something else")
+    next(b for b in at.button if b.label == "Reset prompt").click().run()
+    assert not at.exception
+    assert _prompt_area(at).value == default
+
+
+def test_prompt_editor_blank_prompt_skips_provider(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    calls = _enable_generation(storyteller, monkeypatch)
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+
+    _prompt_area(at).set_value("   ")
+    next(b for b in at.button if b.label == "Generate image").click().run()
+    assert any("Enter a prompt" in e.value for e in at.error)
+    assert calls == []
+
+
+def test_prompt_editor_character_prompt_targets_one_character(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    calls = _enable_generation(storyteller, monkeypatch)
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+
+    areas = [t for t in at.text_area if t.label == "Prompt for the next generated image"]
+    assert len(areas) == 2  # world, then the one character
+    assert "Appearance: Weathered sailor" in areas[1].value
+    areas[1].set_value("Odysseus in armor")
+    [b for b in at.button if b.label == "Generate image"][1].click().run()
+    assert calls == [("image-model", "Odysseus in armor")]
+    assert _current(storyteller).world.image is None
+
+
 def test_clickable_image_downloads_saved_file(storyteller, tmp_path):
     storyteller.saves_dir = tmp_path
     story = Story(

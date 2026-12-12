@@ -79,6 +79,41 @@ def _toggle_image_clear(key: str, filename: str) -> None:
         st.session_state[key] = filename
 
 
+def _reset_prompt(key: str, default: str) -> None:
+    st.session_state[key] = default
+
+
+def _prompt_editor(record: World | Character, key_prefix: str, disabled: bool) -> str | None:
+    """Render the editable generation prompt and return it if it differs from the default.
+
+    The prompt is prefilled from the last saved description and applies to the next
+    generation only. Returns ``None`` when the default should be used.
+    """
+    try:
+        default = st.session_state.storyteller.compose_image_prompt(record)
+    except image_generation.ImageGenerationError:
+        return None  # No saved description yet; generating reports the problem.
+    # The key includes the default so the text refreshes when the saved description changes.
+    key = f"{key_prefix}:prompt:{hash(default)}"
+    with st.expander("Generation prompt"):
+        prompt = st.text_area(
+            "Prompt for the next generated image",
+            value=default,
+            height=200,
+            disabled=disabled,
+            key=key,
+            help="Used for the next generation only and not saved with the story.",
+        )
+        st.form_submit_button(
+            "Reset prompt",
+            key=f"{key}:reset",
+            disabled=disabled,
+            on_click=_reset_prompt,
+            args=(key, default),
+        )
+    return None if prompt == default else prompt
+
+
 def _edit_fields(
     story_id: str,
     record: World | Character,
@@ -133,12 +168,18 @@ def _edit_fields(
             )
     if clear:
         st.caption("Image will be cleared when you save.")
+    custom_prompt = None
+    if generation_enabled and not image_disabled:
+        custom_prompt = _prompt_editor(record, revision_key, disabled)
 
     if generate and not disabled:
         if upload is not None or clear:
             st.error("Resolve the staged image upload or clear before generating.")
             return None
-        return {"action": "generate", "image_revision": revision_key}
+        if custom_prompt is not None and not custom_prompt.strip():
+            st.error("Enter a prompt before generating.")
+            return None
+        return {"action": "generate", "image_revision": revision_key, "prompt": custom_prompt}
     if not submitted or disabled:
         return None
 
@@ -191,7 +232,7 @@ def _render_world(story: Story, disabled: bool) -> None:
         edit = _edit_fields(story.story_id, world, story.world_locked_fields, "world", disabled)
         if edit is not None and edit["action"] == "generate":
             _generate_and_attach(
-                st.session_state.storyteller.generate_world_image(story),
+                st.session_state.storyteller.generate_world_image(story, prompt=edit["prompt"]),
                 "World image generated",
                 edit["image_revision"],
             )
@@ -258,7 +299,9 @@ def _render_characters(story: Story, disabled: bool) -> None:
                 )
                 if edit is not None and edit["action"] == "generate":
                     _generate_and_attach(
-                        st.session_state.storyteller.generate_character_image(story, co.object_id),
+                        st.session_state.storyteller.generate_character_image(
+                            story, co.object_id, prompt=edit["prompt"]
+                        ),
                         f"{co.character.name} image generated",
                         edit["image_revision"],
                     )
