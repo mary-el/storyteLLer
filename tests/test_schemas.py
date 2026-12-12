@@ -226,3 +226,11 @@ def test_world_image_description_lists_every_known_field():
 )
 def test_world_image_description_requires_description(name, description, expected):
     assert World(name=name, description=description).image_description() == expected
+
+
+def test_character_image_description_lists_known_fields():
+    character = Character(name="Circe", appearance="Tall", goals="Rule", image="c.png")
+    assert character.image_description() == (
+        "Name: Circe\nAppearance: Tall\nGoals: Rule\nInventory: Empty"
+    )
+    assert Character(name="Circe", appearance="Unknown").image_description() is None

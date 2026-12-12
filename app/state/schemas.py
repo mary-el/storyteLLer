@@ -42,6 +42,10 @@ class Character(BaseModel):
     state: str = Field("Unknown", description="Current state of the character")
     image: SkipJsonSchema[str | None] = None
 
+    def image_description(self) -> str | None:
+        """Known fields as text for image generation; None without an appearance."""
+        return _image_subject(self, "appearance")
+
 
 class World(BaseModel):
     """A world in the story. Do not add nonexistent fields."""

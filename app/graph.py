@@ -293,6 +293,21 @@ class Storyteller:
         world = story.world.model_copy(update={"image": filename})
         return story.model_copy(update={"world": world})
 
+    async def generate_character_image(self, story: Story, object_id: str) -> Story:
+        """Return a copy of `story` with a generated image on one character.
+
+        Raises KeyError for an unknown `object_id`. Other characters are unchanged.
+        """
+        entry = next((c for c in story.characters if c.object_id == object_id), None)
+        if entry is None:
+            raise KeyError(object_id)
+        filename = await self._generate_image_file(story.story_id, entry.character)
+        character = entry.character.model_copy(update={"image": filename})
+        updated = entry.model_copy(update={"character": character})
+        return story.model_copy(
+            update={"characters": [updated if c is entry else c for c in story.characters]}
+        )
+
     async def rewind_to_user_message(
         self, user_id: str, thread_id: str | None, user_message_id: str
     ) -> str | None:

@@ -933,3 +933,81 @@ def test_generate_world_image_storage_failure_preserves_attachment(
     state = client.get(f"/threads/{thread_id}/state").json()["story"]
     assert state["world"]["image"] == "eldoria.png"
     assert not app.state.thread_locks[thread_id].locked()
+
+
+@pytest.fixture
+def appearance_cast(storyteller):
+    story = Story(
+        title="Gamma",
+        world=World(name="Eldoria", description="Old shores"),
+        characters=[
+            CharacterObject(
+                object_id="hero",
+                character=Character(name="Odysseus", appearance="Weathered sailor", image="a.png"),
+                locked_fields=["name"],
+            ),
+            CharacterObject(
+                object_id="witch",
+                character=Character(name="Circe", appearance="Tall, green-eyed", goals="Rule"),
+            ),
+            CharacterObject(object_id="ghost", character=Character(name="Shade")),
+        ],
+    )
+    messages = [HumanMessage(content="hi"), AIMessage(content="Welcome.")]
+    persistence.save_story(story, messages, "story", "old-thread", storyteller.saves_dir)
+    return story
+
+
+def test_generate_character_image_targets_one_character(
+    client, storyteller, appearance_cast, provider
+):
+    thread_id = _resume(client, appearance_cast.story_id)
+    before = client.get(f"/threads/{thread_id}/state").json()["story"]
+    url = f"/threads/{thread_id}/characters/witch/image"
+
+    response = client.post(f"{url}/generate")
+
+    assert response.status_code == 200
+    story = response.json()["story"]
+    data = _image_bytes(color="green")
+    assert story["characters"][1]["character"]["image"] == f"{sha256(data).hexdigest()}.png"
+    story["characters"][1]["character"]["image"] = None
+    assert story == before
+    assert client.get(url).content == data
+    assert client.get(f"/threads/{thread_id}/characters/hero/image").status_code == 404
+    model, prompt = provider.calls[0]
+    assert model == "image-model"
+    assert prompt.startswith("Create a portrait of this character")
+    assert "Name: Circe\nAppearance: Tall, green-eyed\nGoals: Rule" in prompt
+    assert "Odysseus" not in prompt
+
+    resumed = client.post(f"/saves/{appearance_cast.story_id}/resume").json()
+    assert client.get(f"/threads/{resumed['thread_id']}/characters/witch/image").content == data
+
+
+def test_generate_character_image_errors_skip_provider(
+    app, client, storyteller, appearance_cast, provider
+):
+    thread_id = _resume(client, appearance_cast.story_id)
+    base = f"/threads/{thread_id}/characters"
+    assert client.post(f"{base}/missing/image/generate").status_code == 404
+    assert client.post("/threads/missing/characters/hero/image/generate").status_code == 404
+    assert client.post(f"{base}/ghost/image/generate").status_code == 422
+    lock = asyncio.Lock()
+    asyncio.run(lock.acquire())
+    app.state.thread_locks[thread_id] = lock
+    assert client.post(f"{base}/hero/image/generate").status_code == 409
+    lock.release()
+    assert provider.calls == []
+
+
+def test_generate_character_image_failure_preserves_attachment(
+    app, client, appearance_cast, provider
+):
+    provider.results = [ImageProviderError("boom")]
+    thread_id = _resume(client, appearance_cast.story_id)
+    response = client.post(f"/threads/{thread_id}/characters/hero/image/generate")
+    assert response.status_code == 502
+    story = client.get(f"/threads/{thread_id}/state").json()["story"]
+    assert story["characters"][0]["character"]["image"] == "a.png"
+    assert not app.state.thread_locks[thread_id].locked()

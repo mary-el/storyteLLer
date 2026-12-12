@@ -108,6 +108,7 @@ A FastAPI wrapper around `Storyteller.init` / `tell` / `load` / `update_story`. 
 | `POST` | `/threads/{thread_id}/characters` | Append a character; the server assigns `object_id` |
 | `PATCH` | `/threads/{thread_id}/characters/{object_id}` | Replace one character and its locked fields |
 | `PUT`, `GET`, `DELETE` | `/threads/{thread_id}/characters/{object_id}/image` | Upload, fetch, or clear a character image |
+| `POST` | `/threads/{thread_id}/characters/{object_id}/image/generate` | Generate and attach a character portrait from the saved appearance |
 | `DELETE` | `/threads/{thread_id}/characters/{object_id}` | Remove one character |
 | `GET` | `/saves` | List saved stories, newest first |
 | `POST` | `/saves/{story_id}/resume` | Load a save into a new thread |
@@ -128,9 +129,11 @@ Image uploads take a single multipart `file` and return the updated thread state
 
 `POST /threads/{thread_id}/world/image/generate` takes no body. It builds the `world_prompt` from every saved world text field (`name`, `description`, `history`, and so on, skipping blank or `Unknown` ones; the description must be set), asks the image model for one image, and attaches it like an upload. It needs `image_generation` configured and a save directory, with `OPENAI_API_KEY` in the environment. It returns the updated thread state, including any `save_warning`, and keeps the previous file when regenerating. Errors leave the current attachment unchanged and release the thread lock:
 
+`POST /threads/{thread_id}/characters/{object_id}/image/generate` works the same way for one character. It uses `character_prompt` with that character's saved text fields, requires an `appearance`, and changes only that character's image. Unknown characters return `404` and a blank or `Unknown` appearance returns `422`; both skip the provider.
+
 | Status | Cause |
 | --- | --- |
-| `404` | Thread or world not found |
+| `404` | Thread, world, or character not found |
 | `409` | Another write or turn is in progress, a chat step is pending, generation is not configured, or there is no save directory |
 | `422` | The world description is blank or `Unknown` |
 | `502` | The image provider failed or returned an invalid image |
