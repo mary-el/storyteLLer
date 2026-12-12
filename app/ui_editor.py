@@ -91,7 +91,6 @@ def _edit_fields(
     Returns a ``{"action": "save", ...}`` or ``{"action": "generate", ...}`` mapping,
     or ``None`` when nothing is submitted or the edit could not be prepared.
     """
-    values, locked = _model_fields(record, locked, prefix, disabled)
     saves_dir = st.session_state.storyteller.saves_dir
     image_disabled = disabled or saves_dir is None
     generation_enabled = st.session_state.storyteller.config.image_generation is not None
@@ -111,6 +110,9 @@ def _edit_fields(
     )
     clear_key = f"{revision_key}:clear"
     clear = record.image is not None and st.session_state.get(clear_key) == record.image
+
+    values, locked = _model_fields(record, locked, prefix, disabled)
+
     with st.container(horizontal=True):
         submitted = st.form_submit_button(f"Save {label}", disabled=disabled, type="primary")
         generate = st.form_submit_button(
