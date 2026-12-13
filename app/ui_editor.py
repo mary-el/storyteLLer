@@ -1,4 +1,4 @@
-"""Streamlit page for viewing and editing the current story's world and characters."""
+"""Streamlit view for editing the current story's world and characters."""
 
 from __future__ import annotations
 
@@ -10,6 +10,12 @@ from pydantic import BaseModel
 from app import image_generation, images
 from app.state.schemas import Character, CharacterObject, Story, World, coerce_story
 from app.ui_images import render_downloadable_image
+
+EDITOR_OPEN = "editor_open"
+_GENERATION_NOTICE = "Your text and lock edits are still unsaved."
+_EDITOR_NOTICE = "editor_notice"
+_PENDING_DELETE = "pending_character_delete"
+_PENDING_LEAVE = "pending_editor_leave"
 
 
 def _config() -> dict:
@@ -79,6 +85,15 @@ def _toggle_image_clear(key: str, filename: str) -> None:
         st.session_state[key] = filename
 
 
+def _draft_differs(
+    record: World | Character, values: dict, saved_locked: list[str], new_locked: list[str]
+) -> bool:
+    """Return whether the submitted text or locks differ from the saved record."""
+    if set(new_locked) != set(saved_locked):
+        return True
+    return any(value != getattr(record, name) for name, value in values.items())
+
+
 def _reset_prompt(key: str, default: str) -> None:
     st.session_state[key] = default
 
@@ -114,23 +129,23 @@ def _prompt_editor(record: World | Character, key_prefix: str, disabled: bool) -
     return None if prompt == default else prompt
 
 
+def _image_state_prefix(story_id: str) -> str:
+    return f"image:{st.session_state.thread_id}:{story_id}:"
+
+
 def _edit_fields(
     story_id: str,
     record: World | Character,
     locked: list[str],
     prefix: str,
     disabled: bool,
-) -> dict | None:
-    """Render a form's fields and return the requested action once ready.
-
-    Returns a ``{"action": "save", ...}`` or ``{"action": "generate", ...}`` mapping,
-    or ``None`` when nothing is submitted or the edit could not be prepared.
-    """
+) -> tuple[bool, dict | None]:
+    """Render a record and return its draft status and any requested action."""
     saves_dir = st.session_state.storyteller.saves_dir
     image_disabled = disabled or saves_dir is None
     generation_enabled = st.session_state.storyteller.config.image_generation is not None
     label = "world" if isinstance(record, World) else "character"
-    revision_key = f"image:{st.session_state.thread_id}:{story_id}:{label}:{prefix}"
+    revision_key = f"{_image_state_prefix(story_id)}{label}:{prefix}"
     widget_key = f"{revision_key}:{st.session_state.get(revision_key, 0)}"
 
     if record.image is not None and not render_downloadable_image(
@@ -148,15 +163,19 @@ def _edit_fields(
     clear_key = f"{revision_key}:clear"
     clear = record.image is not None and st.session_state.get(clear_key) == record.image
 
-    values, locked = _model_fields(record, locked, prefix, disabled)
+    values, new_locked = _model_fields(record, locked, revision_key, disabled)
+    draft_differs = _draft_differs(record, values, locked, new_locked)
+    dirty = draft_differs or upload is not None or clear
 
     with st.container(horizontal=True):
-        submitted = st.form_submit_button(f"Save {label}", disabled=disabled, type="primary")
+        submitted = st.form_submit_button(
+            f"Save {label}", key=f"{revision_key}:save", disabled=disabled, type="primary"
+        )
         generate = st.form_submit_button(
             "Generate image",
             key=f"{widget_key}:generate-button",
             disabled=image_disabled or not generation_enabled,
-            help="Generation uses the last saved description.",
+            help="The default prompt uses the last saved description.",
         )
         if record.image is not None:
             st.form_submit_button(
@@ -175,166 +194,241 @@ def _edit_fields(
     if generate and not disabled:
         if upload is not None or clear:
             st.error("Resolve the staged image upload or clear before generating.")
-            return None
+            return dirty, None
         if custom_prompt is not None and not custom_prompt.strip():
             st.error("Enter a prompt before generating.")
-            return None
-        return {"action": "generate", "image_revision": revision_key, "prompt": custom_prompt}
+            return dirty, None
+        return dirty, {
+            "action": "generate",
+            "image_revision": revision_key,
+            "prompt": custom_prompt,
+            "warn_unsaved": draft_differs,
+        }
     if not submitted or disabled:
-        return None
+        return dirty, None
 
     values["image"] = record.image
-    if saves_dir is None or (upload is None and not clear):
-        return {"action": "save", "values": values, "locked": locked, "image_revision": None}
-    if clear and upload is not None:
+    image_changed = not image_disabled and (upload is not None or clear)
+    return dirty, {
+        "action": "save",
+        "values": values,
+        "locked": new_locked,
+        "upload": upload,
+        "clear": clear,
+        "image_revision": revision_key if image_changed else None,
+    }
+
+
+def _apply_edit(story: Story, edit: dict, character: CharacterObject | None = None) -> None:
+    revision = edit["image_revision"]
+    if edit["action"] == "generate":
+        storyteller = st.session_state.storyteller
+        if character is None:
+            request = storyteller.generate_world_image(story, prompt=edit["prompt"])
+            message = "World image generated"
+        else:
+            request = storyteller.generate_character_image(
+                story, character.object_id, prompt=edit["prompt"]
+            )
+            message = f"{character.character.name} image generated"
+        _generate_and_attach(request, message, revision, warn_unsaved=edit["warn_unsaved"])
+        return
+
+    values = edit["values"]
+    if revision is not None and not _prepare_image(story.story_id, edit):
+        return
+    if character is None:
+        updated = story.model_copy(
+            update={"world": World(**values), "world_locked_fields": edit["locked"]}
+        )
+        message = "World saved"
+    else:
+        replacement = Character(**values)
+        updated = story.update_character(character.object_id, replacement, edit["locked"])
+        if revision is not None:
+            target = next(
+                entry for entry in updated.characters if entry.object_id == character.object_id
+            )
+            target.character.image = replacement.image
+        message = f"{replacement.name} saved"
+    _save(updated, message, image_revision=revision)
+
+
+def _prepare_image(story_id: str, edit: dict) -> bool:
+    upload = edit["upload"]
+    values = edit["values"]
+    if edit["clear"] and upload is not None:
         st.error("Choose a replacement or clear the saved image.")
-        return None
+        return False
     if upload is None:
         values["image"] = None
     else:
         data = upload.getvalue()
         if len(data) > images.MAX_IMAGE_BYTES:
             st.error("Image exceeds 10 MiB.")
-            return None
+            return False
         try:
-            values["image"] = images.save_image(saves_dir, story_id, data)
+            values["image"] = images.save_image(
+                st.session_state.storyteller.saves_dir, story_id, data
+            )
         except images.InvalidImage as exc:
             st.error(str(exc))
-            return None
+            return False
         except OSError:
             st.error("Could not save the image. Try saving again.")
-            return None
-    return {"action": "save", "values": values, "locked": locked, "image_revision": revision_key}
+            return False
+    return True
 
 
-def _generate_and_attach(coro, success_message: str, revision_key: str) -> None:
+def _generate_and_attach(
+    coro, success_message: str, revision_key: str, *, warn_unsaved: bool = False
+) -> None:
     """Run a Storyteller image generation coroutine and attach the result, or show an error."""
     try:
         with st.spinner("Generating image…"):
             updated = asyncio.run(coro)
     except image_generation.MissingImageDescription:
-        st.error("Add a description and save it before generating an image.")
+        error = "Add a description and save it before generating an image."
     except image_generation.ImageTimeoutError:
-        st.error("Image generation timed out. Try again.")
+        error = "Image generation timed out. Try again."
     except image_generation.ImageGenerationError as exc:
-        st.error(str(exc) or "Image generation failed. Try again.")
+        error = str(exc) or "Image generation failed. Try again."
     except OSError:
-        st.error("Could not save the generated image. Try again.")
+        error = "Could not save the generated image. Try again."
     else:
+        if warn_unsaved:
+            st.session_state[_EDITOR_NOTICE] = _GENERATION_NOTICE
         _save(updated, success_message, image_revision=revision_key)
-
-
-def _render_world(story: Story, disabled: bool) -> None:
-    world = story.world
-    assert world is not None
-    st.subheader(f"World: {world.name}")
-    with st.form("world_form", border=True):
-        edit = _edit_fields(story.story_id, world, story.world_locked_fields, "world", disabled)
-        if edit is not None and edit["action"] == "generate":
-            _generate_and_attach(
-                st.session_state.storyteller.generate_world_image(story, prompt=edit["prompt"]),
-                "World image generated",
-                edit["image_revision"],
-            )
-        elif edit is not None:
-            edited = World(**edit["values"])
-            _save(
-                story.model_copy(update={"world": edited, "world_locked_fields": edit["locked"]}),
-                "World saved",
-                image_revision=edit["image_revision"],
-            )
-
-
-_PENDING_DELETE = "pending_character_delete"
-
-
-def _delete_character(story: Story, co: CharacterObject, disabled: bool) -> None:
-    """Ask before removing a character. The first click only opens the prompt."""
-    if st.session_state.get(_PENDING_DELETE) == co.object_id:
-        st.caption(f"Delete {co.character.name}?")
-        confirm_col, cancel_col = st.columns(2)
-        with confirm_col:
-            if st.button(
-                "Confirm delete",
-                key=f"confirm_delete_{co.object_id}",
-                disabled=disabled,
-                type="primary",
-                use_container_width=True,
-            ):
-                st.session_state.pop(_PENDING_DELETE, None)
-                _save(story.remove_character(co.object_id), f"{co.character.name} deleted")
-        with cancel_col:
-            if st.button(
-                "Cancel",
-                key=f"cancel_delete_{co.object_id}",
-                disabled=disabled,
-                use_container_width=True,
-            ):
-                st.session_state.pop(_PENDING_DELETE, None)
-                st.rerun()
         return
+    if warn_unsaved:
+        st.warning(_GENERATION_NOTICE)
+    st.error(error)
 
-    if st.button("Delete", key=f"delete_{co.object_id}", disabled=disabled):
-        st.session_state[_PENDING_DELETE] = co.object_id
-        st.rerun()
+
+def _confirm_delete(co: CharacterObject, disabled: bool) -> bool:
+    """Ask before removing a character and return whether the user confirmed."""
+    if st.session_state.get(_PENDING_DELETE) != co.object_id:
+        st.form_submit_button(
+            "Delete",
+            key=f"delete_{co.object_id}",
+            disabled=disabled,
+            on_click=st.session_state.__setitem__,
+            args=(_PENDING_DELETE, co.object_id),
+        )
+        return False
+    st.caption(f"Delete {co.character.name}?")
+    confirm_col, cancel_col = st.columns(2)
+    with confirm_col:
+        confirmed = st.form_submit_button(
+            "Confirm delete",
+            key=f"confirm_delete_{co.object_id}",
+            disabled=disabled,
+            type="primary",
+        )
+    with cancel_col:
+        st.form_submit_button(
+            "Cancel",
+            key=f"cancel_delete_{co.object_id}",
+            disabled=disabled,
+            on_click=st.session_state.pop,
+            args=(_PENDING_DELETE, None),
+        )
+    return confirmed
 
 
-def _render_characters(story: Story, disabled: bool) -> None:
-    head_col, add_col = st.columns([6, 1], vertical_alignment="bottom")
-    with head_col:
-        st.subheader(f"Characters ({len(story.characters)})")
-    with add_col:
-        if st.button("Add character", disabled=disabled, use_container_width=True):
-            _save(story.add_character(), "Character added")
+def _leave_editor(story_id: str | None = None) -> None:
+    if story_id is not None:
+        prefix = _image_state_prefix(story_id)
+        for key in list(st.session_state):
+            if key.startswith(prefix) and key.endswith(":clear"):
+                st.session_state.pop(key)
+    st.session_state.pop(_PENDING_DELETE, None)
+    st.session_state.pop(_PENDING_LEAVE, None)
+    st.session_state[EDITOR_OPEN] = False
 
-    if not story.characters:
-        st.caption("No characters yet.")
-        return
 
-    for co in story.characters:
-        with st.expander(co.character.name):
-            with st.form(f"character_form_{co.object_id}", border=False):
-                edit = _edit_fields(
-                    story.story_id, co.character, co.locked_fields, co.object_id, disabled
-                )
-                if edit is not None and edit["action"] == "generate":
-                    _generate_and_attach(
-                        st.session_state.storyteller.generate_character_image(
-                            story, co.object_id, prompt=edit["prompt"]
-                        ),
-                        f"{co.character.name} image generated",
-                        edit["image_revision"],
-                    )
-                elif edit is not None:
-                    character = Character(**edit["values"])
-                    updated = story.update_character(co.object_id, character, edit["locked"])
-                    if edit["image_revision"] is not None:
-                        target = next(
-                            entry for entry in updated.characters if entry.object_id == co.object_id
-                        )
-                        target.character.image = character.image
-                    _save(updated, f"{character.name} saved", image_revision=edit["image_revision"])
-            _delete_character(story, co, disabled)
+@st.dialog("Unsaved changes", dismissible=False)
+def _confirm_leave(story_id: str) -> None:
+    st.write("Your unsaved edits will be discarded if you return to Chat.")
+    with st.container(horizontal=True):
+        if st.button(
+            "Keep editing",
+            type="primary",
+            on_click=st.session_state.pop,
+            args=(_PENDING_LEAVE, None),
+        ):
+            st.rerun()
+        if st.button("Discard and leave", on_click=_leave_editor, args=(story_id,)):
+            st.rerun()
 
 
 def render() -> None:
     st.header("World & Characters", divider="gray")
     if warning := st.session_state.get("save_warning"):
         st.warning(warning)
+    if notice := st.session_state.pop(_EDITOR_NOTICE, None):
+        st.warning(notice)
     snap = _snapshot()
     story = coerce_story((snap.values or {}).get("story"))
     if story is None or story.world is None:
         st.caption("No world yet. Create one in Chat first.")
+        if st.button("Back to Chat"):
+            _leave_editor(story.story_id if story is not None else None)
+            st.rerun()
         return
 
     disabled = bool(snap.interrupts)
     if disabled:
         st.info("Finish the current step in Chat before editing.")
 
-    _render_world(story, disabled)
-    st.divider()
-    _render_characters(story, disabled)
+    character_edit = None
+    character_to_delete = None
+    with st.form("story_editor", border=False, enter_to_submit=False):
+        leave = st.form_submit_button("Back to Chat")
+        st.subheader(f"World: {story.world.name}")
+        with st.container(border=True):
+            dirty, world_edit = _edit_fields(
+                story.story_id, story.world, story.world_locked_fields, "world", disabled
+            )
+        st.divider()
+        head_col, add_col = st.columns([6, 1], vertical_alignment="bottom")
+        with head_col:
+            st.subheader(f"Characters ({len(story.characters)})")
+        with add_col:
+            add_character = st.form_submit_button(
+                "Add character", disabled=disabled, width="stretch"
+            )
+        if not story.characters:
+            st.caption("No characters yet.")
+        for co in story.characters:
+            with st.expander(co.character.name):
+                character_dirty, edit = _edit_fields(
+                    story.story_id, co.character, co.locked_fields, co.object_id, disabled
+                )
+                dirty = dirty or character_dirty
+                if edit is not None:
+                    character_edit = (edit, co)
+                if _confirm_delete(co, disabled):
+                    character_to_delete = co
 
-
-if __name__ == "__main__":
-    render()
+    # Render every record before a save can rerun and remove unseen widget state.
+    if leave:
+        if dirty:
+            st.session_state[_PENDING_LEAVE] = True
+        else:
+            _leave_editor(story.story_id)
+            st.rerun()
+    elif world_edit is not None:
+        _apply_edit(story, world_edit)
+    elif character_edit is not None:
+        _apply_edit(story, *character_edit)
+    elif add_character:
+        _save(story.add_character(), "Character added")
+    elif character_to_delete is not None:
+        st.session_state.pop(_PENDING_DELETE, None)
+        _save(
+            story.remove_character(character_to_delete.object_id),
+            f"{character_to_delete.character.name} deleted",
+        )
+    if st.session_state.get(_PENDING_LEAVE):
+        _confirm_leave(story.story_id)

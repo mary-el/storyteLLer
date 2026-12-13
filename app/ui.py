@@ -10,7 +10,7 @@ from datetime import datetime
 import dotenv
 import streamlit as st
 
-from app import persistence
+from app import persistence, ui_editor
 from app.graph import Storyteller
 from app.state.schemas import coerce_story
 from app.ui_images import render_saved_image
@@ -148,7 +148,9 @@ def _render_sidebar(story, phase: str) -> None:
         else:
             st.caption("No characters yet.")
 
-        st.page_link(st.session_state.editor_page, label="Edit world & characters")
+        if st.button("Edit world & characters"):
+            st.session_state[ui_editor.EDITOR_OPEN] = True
+            st.rerun()
 
         st.divider()
 
@@ -330,14 +332,10 @@ def chat_page() -> None:
 def main() -> None:
     st.set_page_config(page_title="storyteLLer", page_icon="📖", layout="wide")
     _init_session()
-    editor_page = st.Page("ui_editor.py", title="World & Characters", icon="🌍", url_path="editor")
-    st.session_state.editor_page = editor_page
-    st.navigation(
-        [
-            st.Page(chat_page, title="Chat", icon="💬", default=True),
-            editor_page,
-        ]
-    ).run()
+    if st.session_state.get(ui_editor.EDITOR_OPEN):
+        ui_editor.render()
+    else:
+        chat_page()
 
 
 if __name__ == "__main__":

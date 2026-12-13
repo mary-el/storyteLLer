@@ -14,9 +14,9 @@ from app.state.schemas import Character, CharacterObject, Story, World
 
 
 def _page():
-    from app.ui_editor import render
+    from app.ui import main
 
-    render()
+    main()
 
 
 @pytest.fixture
@@ -29,8 +29,8 @@ def storyteller(monkeypatch):
 def _app(storyteller: Storyteller) -> AppTest:
     at = AppTest.from_function(_page, default_timeout=30)
     at.session_state.storyteller = storyteller
-    at.session_state.user_id = "1"
     at.session_state.thread_id = "t1"
+    at.session_state.editor_open = True
     return at
 
 
@@ -49,6 +49,14 @@ def _story() -> Story:
 def _current(storyteller: Storyteller) -> Story:
     state = asyncio.run(storyteller.get_state("1", "t1"))
     return Story.model_validate(state["story"])
+
+
+def _download_frames(at):
+    return [frame for frame in at.get("iframe") if "download=" in frame.proto.srcdoc]
+
+
+def _button(at, label):
+    return next(button for button in at.button if button.label == label)
 
 
 def _png(color: str = "red") -> bytes:
@@ -73,7 +81,7 @@ def test_edit_and_lock_world_field(storyteller):
 
     at.text_input[0].set_value("New Ithaca")
     at.checkbox[0].check()
-    at.button[0].click().run()  # "Save world" is the first button on the page
+    _button(at, "Save world").click().run()
     assert not at.exception
 
     story = _current(storyteller)
@@ -96,7 +104,7 @@ def test_world_save_failure_reports_the_in_memory_edit(storyteller, tmp_path, mo
         patch.setattr(persistence, "save_story", disk_failure)
         at.file_uploader[0].upload("world.png", _png(), "image/png")
         at.text_input[0].set_value("New Ithaca")
-        at.button[0].click().run()
+        _button(at, "Save world").click().run()
 
     assert not at.exception
     assert "in memory only" in at.warning[0].value
@@ -105,7 +113,7 @@ def test_world_save_failure_reports_the_in_memory_edit(storyteller, tmp_path, mo
     assert world.name == "New Ithaca"
     assert images.find_image(tmp_path, story.story_id, world.image)[0].read_bytes() == _png()
 
-    at.button[0].click().run()
+    _button(at, "Save world").click().run()
     assert not at.warning
     path = tmp_path / f"{story.story_id}.json"
     saved_world = persistence.load_story(path)["story"]["world"]
@@ -121,9 +129,9 @@ def test_world_image_replace_and_clear_persists(storyteller, tmp_path):
 
     for color in ("red", "red", "blue"):
         at.file_uploader[0].upload("world.png", _png(color), "image/png")
-        at.button[0].click().run()
+        _button(at, "Save world").click().run()
         assert not at.exception
-        assert at.get("iframe")
+        assert _download_frames(at)
         assert at.file_uploader[0].value is None
 
     save_path = tmp_path / f"{story.story_id}.json"
@@ -135,19 +143,19 @@ def test_world_image_replace_and_clear_persists(storyteller, tmp_path):
 
     asyncio.run(storyteller.load(save, "1", "t1"))
     at = _app(storyteller).run()
-    assert at.get("iframe")
+    assert _download_frames(at)
     at.text_input[0].set_value("New Ithaca")
     next(button for button in at.button if button.label == "Clear image").click().run()
-    assert at.get("iframe")
+    assert _download_frames(at)
     assert _current(storyteller).world == World(name="Ithaca", image=filename)
     assert at.text_input[0].value == "New Ithaca"
     next(button for button in at.button if button.label == "Undo clear").click().run()
-    at.button[0].click().run()
+    _button(at, "Save world").click().run()
     assert _current(storyteller).world == World(name="New Ithaca", image=filename)
 
     next(button for button in at.button if button.label == "Clear image").click().run()
-    at.button[0].click().run()
-    assert not at.get("iframe")
+    _button(at, "Save world").click().run()
+    assert not _download_frames(at)
     assert persistence.load_story(save_path)["story"]["world"]["image"] is None
     assert path.exists()
 
@@ -175,7 +183,7 @@ def test_failed_world_image_edit_keeps_draft(storyteller, tmp_path, monkeypatch,
     at.text_input[0].set_value("New Ithaca")
     if failure == "conflict":
         next(button for button in at.button if button.label == "Clear image").click().run()
-    at.button[0].click().run()
+    _button(at, "Save world").click().run()
     assert at.error and not at.exception
     assert at.text_input[0].value == "New Ithaca"
     assert at.file_uploader[0].value is not None
@@ -207,7 +215,7 @@ def test_edit_character_image_keeps_other_records(storyteller, tmp_path):
     character_id = story.characters[1].object_id
 
     at.file_uploader[2].upload("circe.png", _png(), "image/png")
-    next(box for box in at.checkbox if box.key.startswith(f"{character_id}_name_")).check()
+    next(box for box in at.checkbox if f":{character_id}_name_" in box.key).check()
     saves = [button for button in at.button if button.label == "Save character"]
     saves[1].click().run()
     assert not at.exception
@@ -357,7 +365,7 @@ def test_generate_world_image_attaches_and_refreshes_preview(storyteller, tmp_pa
 
     generate = next(b for b in at.button if b.label == "Generate image")
     assert not generate.disabled
-    assert generate.help == "Generation uses the last saved description."
+    assert generate.help == "The default prompt uses the last saved description."
     generate.click().run()
     assert not at.exception
     assert not at.error
@@ -365,7 +373,7 @@ def test_generate_world_image_attaches_and_refreshes_preview(storyteller, tmp_pa
     world = _current(storyteller).world
     assert world.image == f"{sha256(_png('green')).hexdigest()}.png"
     assert world.name == "Ithaca"
-    assert at.get("iframe")
+    assert _download_frames(at)
     model, prompt = calls[0]
     assert model == "image-model"
     assert "Description: Rocky island" in prompt
@@ -516,19 +524,123 @@ def test_clickable_image_downloads_saved_file(storyteller, tmp_path):
     )
     _load(storyteller, story)
     at = _app(storyteller).run()
-    assert not at.get("iframe")
+    assert not _download_frames(at)
 
     at.file_uploader[0].upload("world.png", _png(), "image/png")
-    at.button[0].click().run()
+    _button(at, "Save world").click().run()
     assert not at.exception
 
-    frames = at.get("iframe")
+    frames = _download_frames(at)
     assert len(frames) == 1
     html = frames[0].proto.srcdoc
     assert 'download="New_Ithaca.png"' in html
     assert "data:image/png;base64," in html
     filename = _current(storyteller).world.image
     assert images.read_image(tmp_path, story.story_id, filename) == (_png(), "image/png")
+
+
+def test_clean_editor_returns_to_chat(storyteller):
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+
+    _button(at, "Back to Chat").click().run()
+    assert not at.exception
+    assert at.chat_input
+
+
+def test_saving_world_keeps_character_draft_and_blocks_leaving(storyteller):
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+    at.text_input[0].set_value("New Ithaca")
+    at.text_input[1].set_value("Draft Odysseus")
+
+    _button(at, "Save world").click().run()
+    assert _current(storyteller).world.name == "New Ithaca"
+    assert _current(storyteller).characters[0].character.name == "Odysseus"
+    _button(at, "Back to Chat").click().run()
+    assert not at.exception and not at.chat_input
+    _button(at, "Keep editing").click().run()
+    assert at.text_input[1].value == "Draft Odysseus"
+
+    _button(at, "Save character").click().run()
+    _button(at, "Back to Chat").click().run()
+    assert at.chat_input
+    assert _current(storyteller).characters[0].character.name == "Draft Odysseus"
+
+
+@pytest.mark.parametrize("change", ["text", "lock", "upload", "clear"])
+def test_discarded_draft_is_gone_when_editor_reopens(storyteller, tmp_path, change):
+    storyteller.saves_dir = tmp_path
+    story = _story()
+    _load(storyteller, story)
+    at = _app(storyteller).run()
+
+    if change == "text":
+        at.text_input[0].set_value("Draft Ithaca")
+    elif change == "lock":
+        at.checkbox[0].check()
+    elif change == "upload":
+        at.file_uploader[0].upload("draft.png", _png(), "image/png")
+    elif change == "clear":
+        _button(at, "Clear image").click().run()
+
+    _button(at, "Back to Chat").click().run()
+    assert not at.exception and not at.chat_input
+    _button(at, "Discard and leave").click().run()
+    assert at.chat_input
+    assert _current(storyteller) == story
+
+    _button(at, "Edit world & characters").click().run()
+    assert at.text_input[0].value == story.world.name
+    assert not at.checkbox[0].value
+    assert at.file_uploader[0].value is None
+    _button(at, "Back to Chat").click().run()
+    assert at.chat_input
+
+
+def test_staged_clear_is_unsaved_until_saved(storyteller, tmp_path):
+    storyteller.saves_dir = tmp_path
+    _load(storyteller, _story())
+    at = _app(storyteller).run()
+
+    next(button for button in at.button if button.label == "Clear image").click().run()
+    assert any(caption.value == "Image will be cleared when you save." for caption in at.caption)
+    next(button for button in at.button if button.label == "Save world").click().run()
+    assert not at.exception
+    assert _current(storyteller).world.image is None
+    _button(at, "Back to Chat").click().run()
+    assert at.chat_input
+
+
+def test_generate_warns_when_draft_differs_and_keeps_it(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    calls = _enable_generation(storyteller, monkeypatch)
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+
+    at.text_input[0].set_value("Draft Ithaca")
+    next(button for button in at.button if button.label == "Generate image").click().run()
+    assert not at.exception and not at.error
+    warnings = [warning.value for warning in at.warning]
+    assert "Your text and lock edits are still unsaved." in warnings
+    assert calls and "Description: Rocky island" in calls[0][1]
+    assert "Draft Ithaca" not in calls[0][1]
+    assert at.text_input[0].value == "Draft Ithaca"
+    assert _current(storyteller).world.name == "Ithaca"
+    assert _current(storyteller).world.image is not None
+    _button(at, "Back to Chat").click().run()
+    assert _button(at, "Keep editing")
+
+
+def test_prompt_edit_is_not_an_unsaved_story_change(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    _enable_generation(storyteller, monkeypatch)
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+
+    _prompt_area(at).set_value("A stormy harbor")
+    _button(at, "Back to Chat").click().run()
+    assert not at.exception and at.chat_input
 
 
 def test_read_image_missing_returns_none(tmp_path):

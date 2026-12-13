@@ -90,6 +90,8 @@ Choose a PNG, JPEG, or WebP file in the world or character form to add or replac
 
 Click **Generate image** to create an illustration from the last saved description (the world `description` or a character `appearance`); unsaved text in the form is not used. The button needs `image_generation` configured and a save directory, and it is disabled while the world wizard is paused. Resolve a staged upload or clear before generating. A generation error keeps the current attachment and your draft edits. Open **Generation prompt** under the buttons to see the full prompt that will be sent. Edit it to change the next generation only (it is not saved with the story), or press **Reset prompt** to go back to the default built from the saved description. A blank prompt is rejected. Click an image to download it.
 
+Open the editor with **Edit world & characters** in Chat. **Back to Chat** asks for confirmation if any world or character has unsaved text, lock, or image edits. Choose **Keep editing** to keep your drafts or **Discard and leave** to return to Chat and discard them. A generation prompt override applies to image generation only. Reloading or closing the browser tab can discard drafts.
+
 **HTTP API**
 
 ```bash

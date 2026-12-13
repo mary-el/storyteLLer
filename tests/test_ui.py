@@ -16,9 +16,9 @@ from app.utils import STRUCTURED_OUTPUT_ERROR, EventResponse, StoryResponse
 
 
 def _page():
-    from app.ui import chat_page
+    from app.ui import main
 
-    chat_page()
+    main()
 
 
 @pytest.fixture
@@ -64,16 +64,10 @@ def _load_transcript(storyteller: Storyteller) -> None:
     asyncio.run(storyteller.load(save, "1", "t1"))
 
 
-def _app(storyteller: Storyteller, monkeypatch) -> AppTest:
-    import streamlit as st
-
-    from app import ui
-
-    monkeypatch.setattr(ui.st, "page_link", lambda *args, **kwargs: None)
+def _app(storyteller: Storyteller) -> AppTest:
     at = AppTest.from_function(_page, default_timeout=30)
     at.session_state.storyteller = storyteller
     at.session_state.thread_id = "t1"
-    at.session_state.editor_page = st.Page(lambda: None, title="World", url_path="editor")
     return at
 
 
@@ -84,9 +78,7 @@ def _store_image(saves_dir, story_id: str, color: str) -> str:
 
 
 @pytest.mark.parametrize("image_state", ["saved", "missing", "unset"])
-def test_world_image_appears_above_collapsed_details(
-    storyteller, tmp_path, monkeypatch, image_state
-):
+def test_world_image_appears_above_collapsed_details(storyteller, tmp_path, image_state):
     storyteller.saves_dir = tmp_path
     story = Story(world=World(name="Ithaca"))
     if image_state == "saved":
@@ -96,7 +88,7 @@ def test_world_image_appears_above_collapsed_details(
     save = {"story": story.model_dump(mode="json", exclude_none=True), "phase": "story"}
     asyncio.run(storyteller.load(save, "1", "t1"))
 
-    at = _app(storyteller, monkeypatch).run()
+    at = _app(storyteller).run()
 
     assert not at.exception
     details = at.sidebar.expander[0]
@@ -112,7 +104,7 @@ def test_world_image_appears_above_collapsed_details(
         assert not previews
 
 
-def test_character_images_follow_their_details_and_saved_edits(storyteller, tmp_path, monkeypatch):
+def test_character_images_follow_their_details_and_saved_edits(storyteller, tmp_path):
     storyteller.saves_dir = tmp_path
     story = Story(
         world=World(name="Ithaca"),
@@ -127,7 +119,7 @@ def test_character_images_follow_their_details_and_saved_edits(storyteller, tmp_
     save = {"story": story.model_dump(mode="json"), "phase": "story"}
     asyncio.run(storyteller.load(save, "1", "t1"))
 
-    at = _app(storyteller, monkeypatch).run()
+    at = _app(storyteller).run()
     assert not at.exception
     details = at.sidebar.expander[1:3]
     assert [panel.label for panel in details] == ["Odysseus", "Penelope"]
@@ -169,7 +161,7 @@ def test_rewrite_fills_composer_and_confirm_truncates_before_reply(storyteller, 
         return StoryResponse(response=json.dumps({"response": "A new reply."}))
 
     monkeypatch.setattr("app.graph.invoke_structured", narrate)
-    at = _app(storyteller, monkeypatch).run()
+    at = _app(storyteller).run()
     assert not at.exception
 
     for message in at.chat_message:
@@ -217,9 +209,9 @@ def test_rewrite_fills_composer_and_confirm_truncates_before_reply(storyteller, 
     assert snap.values["story"].world_locked_fields == ["name"]
 
 
-def test_cancel_rewrite_restores_chat_input(storyteller, monkeypatch):
+def test_cancel_rewrite_restores_chat_input(storyteller):
     _load_transcript(storyteller)
-    at = _app(storyteller, monkeypatch).run()
+    at = _app(storyteller).run()
     next(button for button in at.button if button.key == "rewrite_msg-2").click().run()
     assert at.text_area[0].value == "go north"
     assert ("user", "go north") not in _transcript(at)
@@ -245,7 +237,7 @@ def test_confirmed_rewrite_keeps_earlier_events_with_real_graph(storyteller, mon
 
     monkeypatch.setattr("app.graph.invoke_structured", narrator)
     _load_transcript(storyteller)
-    at = _app(storyteller, monkeypatch).run()
+    at = _app(storyteller).run()
     next(b for b in at.button if b.key == "rewrite_msg-2").click().run()
     at.text_area[0].set_value("go south")
     next(b for b in at.button if b.key == "send_rewrite").click().run()
@@ -279,7 +271,7 @@ def test_chat_retries_narration_without_showing_failed_turn_in_history(
 
     monkeypatch.setattr("app.graph.invoke_structured", narrate)
     _load_transcript(storyteller)
-    at = _app(storyteller, monkeypatch).run()
+    at = _app(storyteller).run()
     prefix = _transcript(at)
     if rewriting:
         prefix = prefix[:3]
@@ -311,7 +303,7 @@ def test_chat_shows_save_warning_until_the_next_save(storyteller, tmp_path, monk
     monkeypatch.setattr("app.graph.invoke_structured", narrate)
     storyteller.saves_dir = tmp_path
     _load_transcript(storyteller)
-    at = _app(storyteller, monkeypatch).run()
+    at = _app(storyteller).run()
 
     with monkeypatch.context() as patch:
         patch.setattr(persistence, "save_story", disk_failure)
@@ -342,7 +334,7 @@ def test_rewrite_second_feedback_while_the_world_wizard_is_paused(storyteller, m
         return AIMessage(content=drafts[latest])
 
     monkeypatch.setattr(ChatOpenAI, "ainvoke", describe_world)
-    at = _app(storyteller, monkeypatch).run()
+    at = _app(storyteller).run()
     at.chat_input[0].set_value("An island").run()
     first = asyncio.run(storyteller.get_state("1", "t1"))
 
