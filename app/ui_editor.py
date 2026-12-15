@@ -31,7 +31,13 @@ def _snapshot():
     return asyncio.run(st.session_state.storyteller.graph.aget_state(_config()))
 
 
-def _save(story: Story, success_message: str, *, image_revision: str | None = None) -> None:
+def _save(
+    story: Story,
+    success_message: str,
+    *,
+    image_revision: str | None = None,
+    reset_prompt: bool = False,
+) -> None:
     warning = asyncio.run(
         st.session_state.storyteller.update_story(
             story, st.session_state.user_id, st.session_state.thread_id
@@ -40,6 +46,9 @@ def _save(story: Story, success_message: str, *, image_revision: str | None = No
     if image_revision is not None:
         st.session_state[image_revision] = st.session_state.get(image_revision, 0) + 1
         st.session_state.pop(f"{image_revision}:clear", None)
+        if reset_prompt:
+            prompt_revision = f"{image_revision}:prompt_revision"
+            st.session_state[prompt_revision] = st.session_state.get(prompt_revision, 0) + 1
     st.session_state.save_warning = warning
     if warning is None:
         st.toast(success_message)
@@ -108,8 +117,9 @@ def _prompt_editor(record: World | Character, key_prefix: str, disabled: bool) -
         default = st.session_state.storyteller.compose_image_prompt(record)
     except image_generation.ImageGenerationError:
         return None  # No saved description yet; generating reports the problem.
-    # The key includes the default so the text refreshes when the saved description changes.
-    key = f"{key_prefix}:prompt:{hash(default)}"
+    # Refresh the widget after successful generation or a change to the saved description.
+    revision = st.session_state.get(f"{key_prefix}:prompt_revision", 0)
+    key = f"{key_prefix}:prompt:{revision}:{hash(default)}"
     with st.expander("Generation prompt"):
         prompt = st.text_area(
             "Prompt for the next generated image",
@@ -298,7 +308,7 @@ def _generate_and_attach(
     else:
         if warn_unsaved:
             st.session_state[_EDITOR_NOTICE] = _GENERATION_NOTICE
-        _save(updated, success_message, image_revision=revision_key)
+        _save(updated, success_message, image_revision=revision_key, reset_prompt=True)
         return
     if warn_unsaved:
         st.warning(_GENERATION_NOTICE)

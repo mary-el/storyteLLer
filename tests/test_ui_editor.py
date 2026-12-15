@@ -381,20 +381,44 @@ def test_generate_world_image_attaches_and_refreshes_preview(storyteller, tmp_pa
     assert saved["world"]["image"] == world.image
 
 
-def test_generate_world_image_keeps_draft_and_attachment_on_error(
+def test_generate_world_image_keeps_draft_and_attachment_for_retry(
     storyteller, tmp_path, monkeypatch
 ):
     storyteller.saves_dir = tmp_path
-    story = _story()  # world image is "ithaca.png"
-    _enable_generation(storyteller, monkeypatch, image_generation.ImageProviderError("boom"))
+    story = _generate_story()
+    previous_image = images.save_image(tmp_path, story.story_id, _png("red"))
+    story.world.image = previous_image
+    calls = _enable_generation(
+        storyteller, monkeypatch, image_generation.ImageProviderError("boom"), _png("green")
+    )
     _load(storyteller, story)
     at = _app(storyteller).run()
+    default = _prompt_area(at).value
 
     at.text_input[0].set_value("Draft Ithaca")
-    next(b for b in at.button if b.label == "Generate image").click().run()
+    at.checkbox[0].check()
+    _prompt_area(at).set_value("A stormy harbor")
+    _button(at, "Generate image").click().run()
     assert at.error and not at.exception
+    assert _prompt_area(at).value == "A stormy harbor"
     assert at.text_input[0].value == "Draft Ithaca"
-    assert _current(storyteller).world.image == "ithaca.png"
+    assert at.checkbox[0].value
+    assert _current(storyteller).world.image == previous_image
+    assert not list(tmp_path.glob("*.json"))
+
+    def disk_failure(*args, **kwargs):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(persistence, "save_story", disk_failure)
+    _button(at, "Generate image").click().run()
+    assert not at.exception and not at.error
+    assert calls == [("image-model", "A stormy harbor")] * 2
+    assert _current(storyteller).world.image == f"{sha256(_png('green')).hexdigest()}.png"
+    assert any("in memory only" in warning.value for warning in at.warning)
+    assert _prompt_area(at).value == default
+    assert at.text_input[0].value == "Draft Ithaca"
+    assert at.checkbox[0].value
+    assert _current(storyteller).world_locked_fields == []
     assert not list(tmp_path.glob("*.json"))
 
 
@@ -468,10 +492,16 @@ def test_prompt_editor_custom_prompt_is_one_shot_and_not_saved(storyteller, tmp_
     _load(storyteller, _generate_story())
     at = _app(storyteller).run()
 
+    default = _prompt_area(at).value
     _prompt_area(at).set_value("A stormy harbor")
-    next(b for b in at.button if b.label == "Generate image").click().run()
+    _button(at, "Generate image").click().run()
     assert not at.exception and not at.error
     assert calls == [("image-model", "A stormy harbor")]
+    assert _prompt_area(at).value == default
+
+    _button(at, "Generate image").click().run()
+    assert not at.exception and not at.error
+    assert calls == [("image-model", "A stormy harbor"), ("image-model", default)]
     assert _current(storyteller).world.description == "Rocky island"
     assert "A stormy harbor" not in str(_current(storyteller).model_dump())
 
@@ -509,11 +539,19 @@ def test_prompt_editor_character_prompt_targets_one_character(storyteller, tmp_p
 
     areas = [t for t in at.text_area if t.label == "Prompt for the next generated image"]
     assert len(areas) == 2  # world, then the one character
-    assert "Appearance: Weathered sailor" in areas[1].value
+    default = areas[1].value
+    assert "Appearance: Weathered sailor" in default
+    areas[0].set_value("A stormy harbor")
     areas[1].set_value("Odysseus in armor")
     [b for b in at.button if b.label == "Generate image"][1].click().run()
     assert calls == [("image-model", "Odysseus in armor")]
     assert _current(storyteller).world.image is None
+    areas = [t for t in at.text_area if t.label == "Prompt for the next generated image"]
+    assert [area.value for area in areas] == ["A stormy harbor", default]
+
+    [b for b in at.button if b.label == "Generate image"][1].click().run()
+    assert not at.exception and not at.error
+    assert calls == [("image-model", "Odysseus in armor"), ("image-model", default)]
 
 
 def test_clickable_image_downloads_saved_file(storyteller, tmp_path):
