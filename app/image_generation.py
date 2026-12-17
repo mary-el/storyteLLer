@@ -38,11 +38,6 @@ class InvalidImageResult(ImageGenerationError):
     """The provider returned a missing, malformed, or oversized image."""
 
 
-def compose_prompt(template: str, **values: str) -> str:
-    """Format a configured prompt, e.g. ``compose_prompt(prompt, world=text)``."""
-    return template.format(**values)
-
-
 def _decode(response: object) -> bytes:
     data = getattr(response, "data", None)
     if not isinstance(data, list) or not data:

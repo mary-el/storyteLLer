@@ -37,7 +37,7 @@ class TestDefaultConfig:
     def test_env_var_path(self, tmp_path, monkeypatch):
         image_generation = {
             "model": "image-model",
-            "world_prompt": "Paint an illustrated map.",
+            "world_prompt": "Paint {{a map}} of {{{world}}}.",
             "character_prompt": "Draw an ink portrait.",
         }
         custom_config = {**MINIMAL_CONFIG, "image_generation": image_generation}
@@ -48,6 +48,9 @@ class TestDefaultConfig:
         assert config.story_narrator.system_prompt == "narrate"
         assert config.image_generation is not None
         assert config.image_generation.model_dump() == image_generation
+        assert config.image_generation.world_prompt.format(world="Ithaca") == (
+            "Paint {a map} of {Ithaca}."
+        )
 
 
 class TestSchemaValidation:
@@ -79,6 +82,42 @@ class TestSchemaValidation:
     def test_invalid_image_generation_settings_fail(self, settings, field):
         with pytest.raises(ValidationError) as exc_info:
             AppConfig.model_validate({**MINIMAL_CONFIG, "image_generation": settings})
+        assert [error["loc"] for error in exc_info.value.errors()] == [("image_generation", field)]
+
+    @pytest.mark.parametrize("field", ["model", "world_prompt", "character_prompt"])
+    @pytest.mark.parametrize("blank", ["", " \t\n"])
+    def test_blank_image_generation_settings_fail(self, field, blank):
+        settings = {"model": "image-model", field: blank}
+        with pytest.raises(ValidationError) as exc_info:
+            AppConfig.model_validate({**MINIMAL_CONFIG, "image_generation": settings})
+        assert [error["loc"] for error in exc_info.value.errors()] == [("image_generation", field)]
+
+    @pytest.mark.parametrize(
+        ("field", "template"),
+        [
+            ("world_prompt", "{world.description}"),
+            ("world_prompt", "{world[0]}"),
+            ("world_prompt", "{world!r}"),
+            ("world_prompt", "{world:>10}"),
+            ("world_prompt", "{world:}"),
+            ("world_prompt", "{world"),
+            ("world_prompt", "world}"),
+            ("world_prompt", "{character}"),
+            ("world_prompt", "{}"),
+            ("world_prompt", "{0}"),
+            ("character_prompt", "{world}"),
+        ],
+    )
+    def test_invalid_image_prompt_template_fails_on_config_load(self, tmp_path, field, template):
+        settings = {"model": "image-model", field: template}
+        path = tmp_path / "config.yaml"
+        path.write_text(
+            yaml.safe_dump({**MINIMAL_CONFIG, "image_generation": settings}), encoding="utf-8"
+        )
+
+        with pytest.raises(ValidationError) as exc_info:
+            load_app_config(path)
+
         assert [error["loc"] for error in exc_info.value.errors()] == [("image_generation", field)]
 
     def test_missing_required_section_fails(self):

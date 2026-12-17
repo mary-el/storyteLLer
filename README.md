@@ -51,7 +51,7 @@ image_generation:
   character_prompt: "Create a portrait of this character by description: {character}"
 ```
 
-Set `model` to an image generation model and customize either prompt independently. The prompts shown above are the defaults. Like the other prompts, they are Python format strings: `{world}` and `{character}` are replaced with the saved description, and any literal braces must be doubled. Omit `image_generation` to leave generation disabled.
+Set `model` to an image generation model and customize either prompt independently. The prompts shown above are the defaults. The model and prompts must contain non-whitespace text. Each prompt may be literal text or use its own bare placeholder (`{world}` or `{character}`) to include the saved subject description. Double literal braces as `{{` and `}}`. Unsupported placeholders and malformed braces fail configuration validation. Omit `image_generation` to leave generation disabled.
 
 ## Run
 

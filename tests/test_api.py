@@ -4,9 +4,11 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage
+from openai import AsyncOpenAI
 from PIL import Image
 
 from app import persistence
@@ -1010,6 +1012,44 @@ def test_generate_character_image_failure_preserves_attachment(
     assert response.status_code == 502
     story = client.get(f"/threads/{thread_id}/state").json()["story"]
     assert story["characters"][0]["character"]["image"] == "a.png"
+    assert not app.state.thread_locks[thread_id].locked()
+
+
+@pytest.mark.parametrize("target", ["world", "characters/hero"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b'{"created": 1, "data": [{"b64_json": 123}]}', id="numeric-payload"),
+        pytest.param(b'{"data": [', id="invalid-json"),
+    ],
+)
+def test_malformed_image_provider_response_preserves_attachment(
+    app, client, storyteller, appearance_cast, monkeypatch, target, body
+):
+    storyteller.config = storyteller.config.model_copy(
+        update={"image_generation": ImageGenerationConfig(model="image-model")}
+    )
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, content=body, headers={"Content-Type": "application/json"}
+        )
+    )
+
+    def fake_client(**kwargs):
+        return AsyncOpenAI(http_client=httpx.AsyncClient(transport=transport), **kwargs)
+
+    monkeypatch.setattr("app.image_generation.AsyncOpenAI", fake_client)
+    thread_id = _resume(client, appearance_cast.story_id)
+    url = f"/threads/{thread_id}/{target}/image"
+    original = _image_bytes()
+    attached = client.put(url, files={"file": ("previous.png", original, "image/png")})
+    assert attached.status_code == 200
+
+    response = client.post(f"{url}/generate")
+
+    assert response.status_code == 502
+    assert client.get(f"/threads/{thread_id}/state").json()["story"] == attached.json()["story"]
+    assert client.get(url).content == original
     assert not app.state.thread_locks[thread_id].locked()
 
 

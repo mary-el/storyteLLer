@@ -264,9 +264,8 @@ class Storyteller:
     def compose_image_prompt(self, subject: World | Character) -> str:
         """Return the default prompt used to generate an image of `subject`.
 
-        Raises ImageGenerationUnavailable when generation is not configured or the
-        configured template is invalid, and MissingImageDescription when `subject`
-        has no description to draw from.
+        Raises ImageGenerationUnavailable when generation is unavailable and
+        MissingImageDescription when the subject has no description to draw from.
         """
         settings = self._image_settings()
         description = subject.image_description()
@@ -274,13 +273,9 @@ class Storyteller:
             raise image_generation.MissingImageDescription(
                 "Add a description before generating an image."
             )
-        kind = type(subject).__name__.lower()  # "world" or "character"
-        try:
-            return getattr(settings, f"{kind}_prompt").format(**{kind: description})
-        except (KeyError, IndexError, ValueError) as exc:
-            raise image_generation.ImageGenerationUnavailable(
-                f"Invalid image_generation.{kind}_prompt: {exc}"
-            ) from exc
+        if isinstance(subject, World):
+            return settings.world_prompt.format(world=description)
+        return settings.character_prompt.format(character=description)
 
     async def _generate_image_file(
         self, story_id: str, subject: World | Character, prompt: str | None = None

@@ -1,4 +1,6 @@
-from pydantic import BaseModel, Field
+import re
+
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 
 class StoryNarratorConfig(BaseModel):
@@ -64,11 +66,28 @@ class AgentsConfig(BaseModel):
 
 
 class ImageGenerationConfig(BaseModel):
-    """Image model and prompt prefixes for worlds and characters."""
+    """Image model and prompt templates for worlds and characters."""
 
     model: str
     world_prompt: str = "Create an illustration of this world by description: {world}"
     character_prompt: str = "Create a portrait of this character by description: {character}"
+
+    @field_validator("model", "world_prompt", "character_prompt")
+    @classmethod
+    def validate_nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Must not be blank")
+        return value
+
+    @field_validator("world_prompt", "character_prompt")
+    @classmethod
+    def validate_prompt_template(cls, template: str, info: ValidationInfo) -> str:
+        placeholder = "{world}" if info.field_name == "world_prompt" else "{character}"
+        allowed_braces = r"\{\{|\}\}|" + re.escape(placeholder)
+        remaining = re.sub(allowed_braces, "", template)
+        if "{" in remaining or "}" in remaining:
+            raise ValueError(f"Use only {placeholder} as a placeholder and double literal braces")
+        return template
 
 
 class AppConfig(BaseModel):
