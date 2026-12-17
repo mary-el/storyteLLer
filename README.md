@@ -42,16 +42,14 @@ The default provider and model come from `llm.base_url` and `llm.model` in [`app
 
 ### Image generation settings
 
-The optional `image_generation` section configures the model and prompts for the planned world and character image actions.
+Image generation is disabled by default. To enable it, copy the bundled YAML to your own configuration file, add the top-level section below, and set `APP_CONFIG_PATH` to your copy before starting the app. The bundled YAML also includes a commented example. [Bundled configuration](app/config/default.yaml)
 
 ```yaml
 image_generation:
   model: gpt-image-2.5-sunburst
-  world_prompt: "Create an illustration of this world by description: {world}"
-  character_prompt: "Create a portrait of this character by description: {character}"
 ```
 
-Set `model` to an image generation model and customize either prompt independently. The prompts shown above are the defaults. The model and prompts must contain non-whitespace text. Each prompt may be literal text or use its own bare placeholder (`{world}` or `{character}`) to include the saved subject description. Double literal braces as `{{` and `}}`. Unsupported placeholders and malformed braces fail configuration validation. Omit `image_generation` to leave generation disabled.
+Setting only `model` uses the default prompts. Add `world_prompt` or `character_prompt` under `image_generation` to customize either prompt. Each prompt must contain non-whitespace text and may use its own bare placeholder (`{world}` or `{character}`) to include the saved subject description. Double literal braces as `{{` and `}}`. Unsupported placeholders and malformed braces fail configuration validation.
 
 ## Run
 

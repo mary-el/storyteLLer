@@ -16,17 +16,15 @@ MINIMAL_CONFIG = {
 
 
 class TestDefaultConfig:
-    def test_default_yaml_loads_and_validates(self):
+    def test_default_yaml_loads_and_validates(self, monkeypatch):
+        monkeypatch.delenv("APP_CONFIG_PATH", raising=False)
         config = load_app_config()
         assert isinstance(config, AppConfig)
         assert config.llm.get("model")
         assert config.story_narrator.system_prompt
         assert config.agents.character.instructions
         assert config.agents.world.generation_instructions
-        assert config.image_generation is not None
-        assert config.image_generation.model
-        assert "{world}" in config.image_generation.world_prompt
-        assert "{character}" in config.image_generation.character_prompt
+        assert config.image_generation is None
 
     def test_explicit_path(self, tmp_path):
         path = tmp_path / "config.yaml"
@@ -52,6 +50,23 @@ class TestDefaultConfig:
             "Paint {a map} of {Ithaca}."
         )
 
+    def test_env_var_path_enables_image_generation_with_default_prompts(
+        self, tmp_path, monkeypatch
+    ):
+        custom_config = {
+            **MINIMAL_CONFIG,
+            "image_generation": {"model": "gpt-image-2.5-sunburst"},
+        }
+        path = tmp_path / "config.yaml"
+        path.write_text(yaml.safe_dump(custom_config), encoding="utf-8")
+        monkeypatch.setenv("APP_CONFIG_PATH", str(path))
+        settings = load_app_config().image_generation
+
+        assert settings is not None
+        assert settings.model == "gpt-image-2.5-sunburst"
+        assert "{world}" in settings.world_prompt
+        assert "{character}" in settings.character_prompt
+
 
 class TestSchemaValidation:
     def test_defaults_applied(self):
@@ -61,14 +76,6 @@ class TestSchemaValidation:
         assert config.object_generator.max_trim_tokens == 8192
         assert config.greeting
         assert config.image_generation is None
-
-    def test_image_generation_prompt_defaults(self):
-        config = AppConfig.model_validate(
-            {**MINIMAL_CONFIG, "image_generation": {"model": "image-model"}}
-        )
-        assert config.image_generation is not None
-        assert "{world}" in config.image_generation.world_prompt
-        assert "{character}" in config.image_generation.character_prompt
 
     @pytest.mark.parametrize(
         ("settings", "field"),

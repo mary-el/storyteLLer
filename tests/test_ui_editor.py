@@ -22,6 +22,7 @@ def _page():
 @pytest.fixture
 def storyteller(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.delenv("APP_CONFIG_PATH", raising=False)
     config = load_app_config().model_copy(update={"saves_dir": None})
     return Storyteller(config=config)
 
@@ -351,10 +352,22 @@ def _generate_story() -> Story:
     )
 
 
-def test_generate_button_disabled_without_generation_or_storage(storyteller):
+def test_generate_buttons_disabled_with_bundled_config(storyteller, tmp_path):
+    storyteller.saves_dir = tmp_path
     _load(storyteller, _generate_story())
-    at = _app(storyteller).run()  # saves_dir is None in the fixture
-    assert all(button.disabled for button in at.button if button.label == "Generate image")
+    at = _app(storyteller).run()
+    buttons = [button for button in at.button if button.label == "Generate image"]
+    assert len(buttons) == 2
+    assert all(button.disabled for button in buttons)
+
+
+def test_generate_buttons_disabled_without_storage(storyteller, monkeypatch):
+    _enable_generation(storyteller, monkeypatch)
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+    buttons = [button for button in at.button if button.label == "Generate image"]
+    assert len(buttons) == 2
+    assert all(button.disabled for button in buttons)
 
 
 def test_generate_world_image_attaches_and_refreshes_preview(storyteller, tmp_path, monkeypatch):
