@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from typing import Any
+from json import JSONDecodeError
 
 import openai
 from openai import AsyncOpenAI
@@ -43,11 +43,13 @@ def compose_prompt(template: str, **values: str) -> str:
     return template.format(**values)
 
 
-def _decode(response: Any) -> bytes:
+def _decode(response: object) -> bytes:
     data = getattr(response, "data", None)
-    payload = getattr(data[0], "b64_json", None) if data else None
-    if not payload:
+    if not isinstance(data, list) or not data:
         raise InvalidImageResult("Image provider returned no image data.")
+    payload = getattr(data[0], "b64_json", None)
+    if not isinstance(payload, str) or not payload:
+        raise InvalidImageResult("Image provider returned no usable Base64 image data.")
     # Reject oversized payloads before decoding (Base64 inflates by 4/3).
     if len(payload) > (images.MAX_IMAGE_BYTES + 2) // 3 * 4:
         raise InvalidImageResult("Generated image exceeds the size limit.")
@@ -87,6 +89,8 @@ async def generate_image(
             )
     except (openai.APITimeoutError, TimeoutError) as exc:
         raise ImageTimeoutError("Image generation timed out.") from exc
+    except (JSONDecodeError, UnicodeDecodeError, openai.APIResponseValidationError) as exc:
+        raise InvalidImageResult("Image provider returned an invalid response.") from exc
     except openai.OpenAIError as exc:
         raise ImageProviderError(f"Image provider error: {exc}") from exc
     finally:

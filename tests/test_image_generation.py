@@ -50,9 +50,16 @@ def test_returns_decoded_bytes_and_sends_arguments():
 @pytest.mark.parametrize(
     "response",
     [
+        None,
         SimpleNamespace(data=[]),
         SimpleNamespace(data=None),
+        SimpleNamespace(data={"b64_json": "cG5n"}),
+        SimpleNamespace(data=123),
+        SimpleNamespace(data=[SimpleNamespace()]),
         _response(None),
+        _response(""),
+        _response(123),
+        _response(b"cG5n"),
         _response("not base64!!"),
         _response(base64.b64encode(b"x" * (images.MAX_IMAGE_BYTES + 1)).decode()),
     ],
