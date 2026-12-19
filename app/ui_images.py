@@ -46,11 +46,12 @@ def render_saved_image(saves_dir: Path | None, story_id: str, filename: str | No
     """Return whether the saved image was rendered."""
     if saves_dir is None or filename is None:
         return False
-    asset = images.find_image(saves_dir, story_id, filename)
-    if asset is None:
+    loaded = images.read_image(saves_dir, story_id, filename)
+    if loaded is None:
         return False
+    data, _ = loaded
     try:
-        st.image(asset[0].read_bytes(), width=240)
+        st.image(data, width=240)
     except OSError:
         return False
     return True

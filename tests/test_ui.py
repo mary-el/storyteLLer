@@ -77,12 +77,15 @@ def _store_image(saves_dir, story_id: str, color: str) -> str:
         return images.save_image(saves_dir, story_id, output.getvalue())
 
 
-@pytest.mark.parametrize("image_state", ["saved", "missing", "unset"])
+@pytest.mark.parametrize("image_state", ["saved", "missing", "unreadable", "unset"])
 def test_world_image_appears_above_collapsed_details(storyteller, tmp_path, image_state):
     storyteller.saves_dir = tmp_path
     story = Story(world=World(name="Ithaca"))
-    if image_state == "saved":
+    if image_state in ("saved", "unreadable"):
         story.world.image = _store_image(tmp_path, story.story_id, "blue")
+        if image_state == "unreadable":
+            path, _ = images.find_image(tmp_path, story.story_id, story.world.image)
+            path.write_bytes(b"invalid image")
     elif image_state == "missing":
         story.world.image = f"{'0' * 64}.png"
     save = {"story": story.model_dump(mode="json", exclude_none=True), "phase": "story"}
