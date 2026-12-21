@@ -210,14 +210,26 @@ def _render_history(messages: list[dict], pending_prompt: str | None) -> None:
 
 
 def _submit_turn(user_input: str) -> None:
-    with st.spinner("Narrating…"):
-        try:
-            result = asyncio.run(
-                st.session_state.storyteller.tell_result(user_input, _USER_ID, _thread_id())
-            )
-        except Exception as e:
-            logger.error(f"UI tell failed: {e}")
-            result = {"type": "error", "text": STRUCTURED_OUTPUT_ERROR}
+    reply = st.empty()
+    reply.markdown("*Narrating…*")
+
+    async def stream_reply() -> dict:
+        result = {"type": "error", "text": STRUCTURED_OUTPUT_ERROR}
+        async for event in st.session_state.storyteller.tell_stream(
+            user_input, _USER_ID, _thread_id(), stream_text=True
+        ):
+            if event["type"] == "preview":
+                reply.markdown(event["text"] or "*Narrating…*")
+            elif event["type"] in ("message", "error"):
+                result = event
+        return result
+
+    try:
+        result = asyncio.run(stream_reply())
+    except Exception as e:
+        logger.error(f"UI tell failed: {e}")
+        result = {"type": "error", "text": STRUCTURED_OUTPUT_ERROR}
+    reply.empty()
 
     if result["type"] == "error":
         st.session_state.failed_turn = {"input": user_input, "error": result["text"]}

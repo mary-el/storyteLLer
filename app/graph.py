@@ -5,14 +5,21 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import dotenv
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    RemoveMessage,
+)
 from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command, StateSnapshot
+from langgraph.types import Command, StateSnapshot, StreamMode
 from pydantic import BaseModel
+from pydantic_core import from_json
 
 from app import image_generation, images, persistence
 from app.agents.character_agent import CharacterAgent
@@ -44,6 +51,23 @@ def _checkpoint_messages(snapshot: StateSnapshot) -> list[BaseMessage]:
             if task.name == "generate_world" and isinstance(task.state, StateSnapshot):
                 return task.state.values.get("messages", [])
     return snapshot.values.get("messages", [])
+
+
+def _reply_preview(node: str, text: str) -> str:
+    if node == "story":
+        try:
+            output = from_json(text, allow_partial="trailing-strings")
+        except ValueError:
+            return ""
+        text = output.get("response") if isinstance(output, dict) else None
+        if not isinstance(text, str):
+            return ""
+
+    visible = text.strip()
+    # The world wizard can return an approval command in place of a draft.
+    if node == "generate_description" and "done".startswith(visible.casefold()):
+        return ""
+    return visible
 
 
 class Storyteller:
@@ -133,9 +157,9 @@ class Storyteller:
         return strip_thinking(prompt.strip()) or str(value)
 
     async def tell_stream(
-        self, query: str, user_id: str, thread_id: str | None = None
+        self, query: str, user_id: str, thread_id: str | None = None, *, stream_text: bool = False
     ) -> AsyncIterator[dict]:
-        """Stream node events for one turn, followed by a message or error event."""
+        """Stream node events and optional reply previews, then a message or error."""
         # Check checkpoint for pending interrupts — avoids stale in-memory flag sending
         # normal story turns as Command(resume) into the object generator subgraph.
         config = _thread_config(user_id, thread_id)
@@ -146,12 +170,38 @@ class Storyteller:
                 input_data = Command(resume=query)
             else:
                 input_data = {"messages": [HumanMessage(content=query)], "user_id": user_id}
-            async for _namespace, update in self.graph.astream(
-                input_data, config, stream_mode="updates", subgraphs=True
+            modes: list[StreamMode] = ["updates", "messages"] if stream_text else ["updates"]
+            active_reply = None
+            reply = preview = ""
+            async for _namespace, mode, data in self.graph.astream(
+                input_data, config, stream_mode=modes, subgraphs=True
             ):
-                for node in update:
-                    if node != "__interrupt__":
-                        yield {"type": "node", "node": node}
+                if mode == "updates":
+                    for node in data:
+                        if node != "__interrupt__":
+                            yield {"type": "node", "node": node}
+                    continue
+
+                chunk, metadata = data
+                node = metadata.get("langgraph_node")
+                if node not in ("story", "generate_description") or not isinstance(
+                    chunk, AIMessageChunk
+                ):
+                    continue
+                part = chunk.text
+                if node == "story" and chunk.tool_call_chunks:
+                    part = "".join(call["args"] or "" for call in chunk.tool_call_chunks)
+                if not part:
+                    continue
+                if (node, chunk.id) != active_reply:
+                    # Structured output retries start a new model run.
+                    active_reply = (node, chunk.id)
+                    reply = ""
+                reply += part
+                visible = _reply_preview(node, reply)
+                if visible != preview:
+                    preview = visible
+                    yield {"type": "preview", "text": visible}
             snap = await self.graph.aget_state(config)
             awaiting_feedback = bool(snap.interrupts)
             self.waiting_for_feedback = awaiting_feedback

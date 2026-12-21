@@ -3,9 +3,11 @@ import json
 from io import BytesIO
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, message_to_dict
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, message_to_dict
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
 from PIL import Image
+from streamlit.delta_generator import DeltaGenerator
 from streamlit.testing.v1 import AppTest
 
 from app import images, persistence
@@ -75,6 +77,56 @@ def _store_image(saves_dir, story_id: str, color: str) -> str:
     with Image.new("RGB", (2, 2), color) as image, BytesIO() as output:
         image.save(output, format="PNG")
         return images.save_image(saves_dir, story_id, output.getvalue())
+
+
+@pytest.mark.parametrize("phase", ["world", "story"])
+def test_chat_renders_live_reply_before_model_finishes(storyteller, monkeypatch, phase):
+    if phase == "story":
+        _load_transcript(storyteller)
+
+    heading = '{"response":"' if phase == "story" else ""
+    streamed = asyncio.Event()
+    visible_when_live = []
+    markdown = DeltaGenerator.markdown
+
+    def record_markdown(self, body, *args, **kwargs):
+        visible_when_live.append(body)
+        if body == "A misty island":
+            streamed.set()
+        return markdown(self, body, *args, **kwargs)
+
+    async def generate(self, messages, **kwargs):
+        yield ChatGenerationChunk(message=AIMessageChunk(content=heading + "A misty"))
+        yield ChatGenerationChunk(message=AIMessageChunk(content=" island"))
+        await asyncio.wait_for(streamed.wait(), timeout=5)
+        if phase == "story":
+            yield ChatGenerationChunk(
+                message=AIMessageChunk(content=' appears.","add_event":false}')
+            )
+            yield ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="",
+                    additional_kwargs={"parsed": {"response": "A misty island appears."}},
+                )
+            )
+        else:
+            yield ChatGenerationChunk(message=AIMessageChunk(content=" appears."))
+
+    monkeypatch.setattr(DeltaGenerator, "markdown", record_markdown)
+    monkeypatch.setattr(ChatOpenAI, "_astream", generate)
+    at = _app(storyteller).run()
+    prefix = _transcript(at)
+    at.chat_input[0].set_value("Describe the island").run()
+
+    assert not at.exception
+    assert not at.error
+    assert "A misty island" in visible_when_live
+    assert all(not line.startswith("{") for line in visible_when_live)
+    assert _transcript(at) == [
+        *prefix,
+        ("user", "Describe the island"),
+        ("assistant", "A misty island appears."),
+    ]
 
 
 @pytest.mark.parametrize("image_state", ["saved", "missing", "unreadable", "unset"])
