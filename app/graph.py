@@ -4,7 +4,6 @@ import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-import dotenv
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -37,8 +36,6 @@ from app.utils import (
     strip_thinking,
     visible_response,
 )
-
-dotenv.load_dotenv()
 
 
 def _thread_config(user_id: str, thread_id: str | None) -> RunnableConfig:

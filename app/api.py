@@ -12,7 +12,6 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, AsyncGenerator, AsyncIterator, Optional
 
-import dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
@@ -23,10 +22,9 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app import image_generation, images, persistence
 from app.graph import Storyteller
+from app.startup import startup
 from app.state.schemas import Character, Story, World, coerce_story
 from app.utils import logger
-
-dotenv.load_dotenv()
 
 _DEFAULT_CORS_ORIGINS = "http://localhost:5173"
 _MAX_IMAGE_REQUEST_BYTES = images.MAX_IMAGE_BYTES + 64 * 1024
@@ -633,4 +631,5 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
     return app
 
 
+startup()
 app = create_app()

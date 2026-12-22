@@ -1,10 +1,10 @@
-import dotenv
 from langchain_openai import ChatOpenAI
 
 from app.config import load_app_config
 from app.graph import Storyteller
+from app.startup import startup
 
-dotenv.load_dotenv()
+startup()
 
 # Namespace is now constructed dynamically from user_id in config
 # When invoking the graph via API, include user_id in config:

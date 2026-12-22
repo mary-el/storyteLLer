@@ -3,11 +3,11 @@ import asyncio
 import traceback
 from datetime import datetime
 
-import dotenv
 from loguru import logger
 
 from app import persistence
 from app.graph import Storyteller
+from app.startup import startup
 from app.utils import print_message, split_thinking
 
 
@@ -124,6 +124,7 @@ async def main(user_id: str = "1") -> None:
     Args:
         user_id: The user ID for the session
     """
+    startup()
     storyteller = Storyteller()
 
     # Run interactive conversation
@@ -150,5 +151,4 @@ Examples:
 
 
 if __name__ == "__main__":
-    dotenv.load_dotenv()
     cli()

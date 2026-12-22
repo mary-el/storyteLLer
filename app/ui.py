@@ -7,16 +7,14 @@ import json
 import uuid
 from datetime import datetime
 
-import dotenv
 import streamlit as st
 
 from app import persistence, ui_editor
 from app.graph import Storyteller
+from app.startup import startup
 from app.state.schemas import coerce_story
 from app.ui_images import render_saved_image
 from app.utils import STRUCTURED_OUTPUT_ERROR, logger, split_thinking, strip_thinking
-
-dotenv.load_dotenv()
 
 _USER_ID = "1"
 
@@ -342,6 +340,7 @@ def chat_page() -> None:
 
 
 def main() -> None:
+    startup()
     st.set_page_config(page_title="storyteLLer", page_icon="📖", layout="wide")
     _init_session()
     if st.session_state.get(ui_editor.EDITOR_OPEN):
