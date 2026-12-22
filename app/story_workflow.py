@@ -65,7 +65,9 @@ def next_after_start(state: StorytellerState) -> Literal["greeting", "generate_w
     story = state.get("story")
     if story is not None and story.world is not None:
         return "story"
-    return "generate_world" if state.get("messages") else "greeting"
+    if state.get("messages") or state.get("pending_world_input") is not None:
+        return "generate_world"
+    return "greeting"
 
 
 def route_from_story(state: StorytellerState) -> list[str]:

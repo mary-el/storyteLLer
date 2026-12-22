@@ -162,9 +162,13 @@ class Storyteller:
         config = _thread_config(user_id, thread_id)
         try:
             snap = await self.graph.aget_state(config)
+            story = snap.values.get("story")
             if snap.interrupts:
                 logger.info(f"Sending command: {query}")
                 input_data = Command(resume=query)
+            elif story is None or story.world is None:
+                # The wizard commits the input and its draft together.
+                input_data = {"pending_world_input": query, "user_id": user_id}
             else:
                 input_data = {"messages": [HumanMessage(content=query)], "user_id": user_id}
             modes: list[StreamMode] = ["updates", "messages"] if stream_text else ["updates"]
@@ -202,7 +206,11 @@ class Storyteller:
             snap = await self.graph.aget_state(config)
             awaiting_feedback = bool(snap.interrupts)
             self.waiting_for_feedback = awaiting_feedback
-            if not snap.values.get("_narration_failed"):
+            draft_failed = any(
+                isinstance(item.value, dict) and item.value.get("draft_failed")
+                for item in snap.interrupts
+            )
+            if not draft_failed and not snap.values.get("_narration_failed"):
                 save_warning = self._auto_save(snap.values, config)
                 event = {
                     "type": "message",

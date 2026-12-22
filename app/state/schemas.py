@@ -182,6 +182,8 @@ class WorldWizardState(MessagesState):
     """Channels shared with the world wizard."""
 
     world_status: NotRequired[Literal["approved", "drafting", "extraction_failed"] | None]
+    pending_world_input: NotRequired[str | None]
+    draft_failed: NotRequired[bool]
     generated_world: NotRequired[World | None]
 
 

@@ -34,7 +34,7 @@ class WorldGenerator:
 
     @staticmethod
     async def initialize_world(state: WorldWizardState) -> WorldWizardState:
-        return {"generated_world": None, "world_status": "drafting"}
+        return {"generated_world": None, "world_status": None, "draft_failed": False}
 
     async def extract(self, state: WorldWizardState) -> WorldWizardState:
         try:
@@ -73,27 +73,52 @@ class WorldGenerator:
                 ),
                 None,
             )
-        feedback = interrupt({"hint": hint, "draft": draft})
+        prompt = {"hint": hint, "draft": draft}
+        if state.get("draft_failed"):
+            prompt["draft_failed"] = True
+        feedback = interrupt(prompt)
         logger.info(f"Received feedback from interrupt: {feedback}")
-        return {
-            "messages": [HumanMessage(content=feedback)],
-            "world_status": "approved" if feedback.strip().casefold() == "done" else "drafting",
-        }
+        if feedback.strip().casefold() == "done":
+            return {
+                "messages": [HumanMessage(content=feedback)],
+                "world_status": "approved",
+                "draft_failed": False,
+            }
+        return {"pending_world_input": feedback}
 
     @staticmethod
     def should_extract(state: WorldWizardState) -> bool:
         return state.get("world_status") == "approved"
 
     async def generate_description(self, state: WorldWizardState) -> WorldWizardState:
-        messages = self._trimmed_history(state.get("messages", []))
-        answer = await self.llm.ainvoke(
-            messages + [SystemMessage(content=self.prompts.generation_instructions)]
-        )
-        draft = strip_thinking(answer.content)
+        pending = state.get("pending_world_input")
+        additions: list[BaseMessage] = []
+        if pending is not None:
+            additions.append(HumanMessage(content=pending))
+        try:
+            messages = self._trimmed_history([*state.get("messages", []), *additions])
+            answer = await self.llm.ainvoke(
+                messages + [SystemMessage(content=self.prompts.generation_instructions)]
+            )
+            draft = strip_thinking(answer.content)
+        except Exception as exc:
+            # The first request has no interrupted wizard to resume.
+            if state.get("world_status") is None:
+                raise
+            # A failed revision must pause again at the previous prompt. Otherwise
+            # LangGraph replays it before consuming the player's next submission.
+            logger.error(f"World revision failed: {exc}")
+            return {"pending_world_input": None, "draft_failed": True}
         logger.debug(f"Generated world description: {draft}")
-        if draft.casefold() == "done":
-            return {"world_status": "approved"}
-        return {"messages": [AIMessage(content=draft, response_metadata=answer.response_metadata)]}
+        approved = draft.casefold() == "done"
+        if not approved:
+            additions.append(AIMessage(content=draft, response_metadata=answer.response_metadata))
+        return {
+            "messages": additions,
+            "world_status": "approved" if approved else "drafting",
+            "pending_world_input": None,
+            "draft_failed": False,
+        }
 
     def _trimmed_history(self, messages: list[BaseMessage]) -> list[BaseMessage]:
         cleaned = [

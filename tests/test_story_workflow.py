@@ -15,6 +15,59 @@ from app.state.schemas import Character, CharacterObject, Story, World
 from app.utils import STRUCTURED_OUTPUT_ERROR, EventResponse, StoryResponse
 
 
+@pytest.mark.parametrize("revision", [False, True], ids=["first-draft", "revision"])
+@pytest.mark.parametrize("retry", ["A harbor", "A lighthouse"], ids=["retry", "change"])
+def test_failed_world_draft_does_not_commit_input(monkeypatch, tmp_path, revision, retry):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    requests = []
+    outcomes = iter((["An island."] if revision else []) + [None, "New draft."])
+
+    async def describe_world(self, messages):
+        requests.append([m.content for m in messages if isinstance(m, HumanMessage)])
+        answer = next(outcomes)
+        if answer is None:
+            raise RuntimeError("draft unavailable")
+        return AIMessage(content=answer)
+
+    class WorldExtractor:
+        async def ainvoke(self, request):
+            return {"responses": [World(name="Island")]}
+
+    async def narrate(llm, schema, messages):
+        return StoryResponse(response="You arrive.")
+
+    monkeypatch.setattr(ChatOpenAI, "ainvoke", describe_world)
+    monkeypatch.setattr(WorldGenerator, "_create_extractor", lambda self: WorldExtractor())
+    monkeypatch.setattr("app.graph.invoke_structured", narrate)
+    config = load_app_config().model_copy(update={"saves_dir": str(tmp_path)})
+    storyteller = Storyteller(config=config)
+
+    async def play():
+        await storyteller.init("player")
+        if revision:
+            assert await storyteller.tell("An island", "player") == "An island."
+        before = await storyteller.get_state("player")
+        result = await storyteller.tell_result("A harbor", "player")
+        assert result["type"] == "error"
+        assert await storyteller.get_state("player") == before
+        assert not list(tmp_path.glob("*.json"))
+
+        assert await storyteller.tell(retry, "player") == "New draft."
+        after = await storyteller.get_state("player")
+        assert after["turn"] == before["turn"] + 1
+        assert after["messages"][:-2] == before["messages"]
+        assert [m["content"] for m in after["messages"][-2:]] == [retry, "New draft."]
+        assert after["pending_prompt"] == "New draft."
+        assert await storyteller.tell("done", "player") == "You arrive."
+        return await storyteller.get_state("player")
+
+    state = asyncio.run(play())
+    prefix = ["An island"] if revision else []
+    assert requests == ([prefix] if revision else []) + [prefix + ["A harbor"], prefix + [retry]]
+    users = [m["content"] for m in state["messages"] if m["role"] == "user"]
+    assert users == [*prefix, retry, "done"]
+
+
 @pytest.mark.parametrize("opening_fails", [False, True], ids=["success", "retry"])
 def test_world_wizard_resumes_and_enters_story_play(monkeypatch, tmp_path, opening_fails):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
