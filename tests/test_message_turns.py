@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, message_to_dict
@@ -66,6 +67,37 @@ def test_turns_follow_user_positions_through_repeated_rewrites(storyteller):
         assert (await storyteller.get_state("1", "reloaded"))["turn"] == 3
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("world", "phase", "expected"),
+    [
+        ({"name": "Sea"}, None, "story"),
+        ({}, None, "story"),
+        (None, None, "world"),
+        ({"name": "Sea"}, "world", "world"),
+        ({"name": "Sea"}, "story", "story"),
+    ],
+)
+def test_list_and_resume_agree_on_saved_phase(storyteller, tmp_path, world, phase, expected):
+    data = save_data()
+    data["story"]["world"] = world
+    if phase is None:
+        del data["phase"]
+    else:
+        data["phase"] = phase
+    path = tmp_path / "legacy.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    async def resume():
+        await storyteller.load(persistence.load_story(path), "1", "t")
+        return await storyteller.get_state("1", "t")
+
+    [listed] = persistence.list_saves(tmp_path)
+    resumed = asyncio.run(resume())
+    assert listed["phase"] == resumed["phase"] == expected
+    assert listed["turn"] == resumed["turn"] == 2
+    assert persistence.load_story(path) == data
 
 
 @pytest.mark.parametrize("counter", [None, 0, 99])

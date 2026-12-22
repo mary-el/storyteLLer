@@ -12,7 +12,7 @@ from typing import Any
 from langchain_core.messages import BaseMessage, message_to_dict, messages_from_dict
 
 from app.history import user_messages
-from app.state.schemas import Story
+from app.state.schemas import Story, StoryStep
 
 
 def save_story(
@@ -58,6 +58,16 @@ def load_story(save_path: str | Path) -> dict[str, Any]:
     return json.loads(Path(save_path).read_text(encoding="utf-8"))
 
 
+def saved_phase(data: dict[str, Any]) -> StoryStep:
+    """Infer a missing phase from the world, including a world with only defaults."""
+    phase = data.get("phase")
+    if phase in ("world", "story"):
+        return phase
+    story = data.get("story") or {}
+    world = story.world if isinstance(story, Story) else story.get("world")
+    return "story" if world is not None else "world"
+
+
 def list_saves(saves_dir: str | Path) -> list[dict[str, Any]]:
     """Return save metadata for all worlds, sorted newest-first."""
     saves_path = Path(saves_dir)
@@ -73,7 +83,7 @@ def list_saves(saves_dir: str | Path) -> list[dict[str, Any]]:
                     "story_id": data.get("story_id", ""),
                     "title": data.get("title", "Untitled"),
                     "saved_at": data.get("saved_at", ""),
-                    "phase": data.get("phase", ""),
+                    "phase": saved_phase(data),
                     "turn": len(user_messages(reconstruct_messages(data.get("messages", [])))),
                     "path": str(file),
                 }

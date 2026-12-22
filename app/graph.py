@@ -274,7 +274,7 @@ class Storyteller:
         config = _thread_config(user_id, thread_id)
         story = Story.model_validate(save_data["story"])
         messages = persistence.reconstruct_messages(save_data.get("messages", []))
-        phase = save_data.get("phase", "world")
+        phase = persistence.saved_phase(save_data)
 
         # Reset only this thread so no old state bleeds in; other threads stay intact.
         if self.checkpointer is not None:
