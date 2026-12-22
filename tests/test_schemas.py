@@ -91,6 +91,27 @@ class TestModels:
         assert restored.characters[0].locked_fields == ["backstory"]
 
 
+def test_update_world_preserves_attachments_unless_explicitly_replaced():
+    story = Story(world=World(name="Before", image="old.png"), world_locked_fields=["history"])
+    draft = World(name="After", image="new.png")
+    locks = ["name"]
+    edited = story.update_world(draft, locks)
+    locks.clear()
+
+    assert edited.world == World(name="After", image="old.png")
+    assert edited.world_locked_fields == ["name"]
+    assert story.world.name == "Before"
+    assert story.world_locked_fields == ["history"]
+    assert story.update_world(draft, replace_image=True).world.image == "new.png"
+    assert story.update_world(World(), replace_image=True).world.image is None
+
+
+@pytest.mark.parametrize("field", ["image", "missing"])
+def test_update_world_rejects_non_text_locks(field):
+    with pytest.raises(ValueError, match="Unknown lock fields"):
+        Story(world=World()).update_world(World(), [field])
+
+
 class TestCharacterCast:
     def test_add_character_appends_defaults(self):
         story = Story(characters=[CharacterObject(object_id="hero", character=Character(name="A"))])

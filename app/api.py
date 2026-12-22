@@ -21,9 +21,18 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app import image_generation, images, persistence
-from app.graph import Storyteller, ThreadNotFound
+from app.graph import EditPending, Storyteller, ThreadNotFound
 from app.startup import startup
-from app.state.schemas import Character, ChatMessage, Story, World, coerce_story
+from app.state.schemas import (
+    Character,
+    ChatMessage,
+    MutationResult,
+    Story,
+    World,
+    WorldNotFound,
+    coerce_story,
+    validate_lock_fields,
+)
 from app.utils import logger
 
 _DEFAULT_CORS_ORIGINS = "http://localhost:5173"
@@ -94,11 +103,11 @@ class ResumedThread(BaseModel):
     state: ThreadState
 
 
-def _known_lock_fields(names: list[str], model: type[BaseModel]) -> list[str]:
-    unknown = [name for name in names if name == "image" or name not in model.model_fields]
-    if unknown:
-        raise ValueError(f"Unknown lock fields: {', '.join(unknown)}")
-    return names
+def _mutation_response(result: MutationResult) -> dict:
+    state = result.view.model_dump(mode="json")
+    if result.save_warning:
+        state["save_warning"] = result.save_warning
+    return state
 
 
 class WorldUpdate(BaseModel):
@@ -110,7 +119,7 @@ class WorldUpdate(BaseModel):
     @field_validator("world_locked_fields")
     @classmethod
     def locks_are_world_fields(cls, names: list[str]) -> list[str]:
-        return _known_lock_fields(names, World)
+        return validate_lock_fields(names, World)
 
 
 class CharacterUpdate(BaseModel):
@@ -122,7 +131,7 @@ class CharacterUpdate(BaseModel):
     @field_validator("locked_fields")
     @classmethod
     def locks_are_character_fields(cls, names: list[str]) -> list[str]:
-        return _known_lock_fields(names, Character)
+        return validate_lock_fields(names, Character)
 
 
 class CharacterCreate(BaseModel):
@@ -134,7 +143,7 @@ class CharacterCreate(BaseModel):
     @field_validator("locked_fields")
     @classmethod
     def locks_are_character_fields(cls, names: list[str]) -> list[str]:
-        return _known_lock_fields(names, Character)
+        return validate_lock_fields(names, Character)
 
 
 def get_storyteller(request: Request) -> Storyteller:
@@ -233,13 +242,28 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         return {**state, "save_warning": save_warning} if save_warning else state
 
     @asynccontextmanager
-    async def editable_story(st: Storyteller, user_id: str, thread_id: str):
-        """Yield a detached story from the serialized state while holding the turn lock."""
-        await require_state(st, user_id, thread_id)
+    async def thread_write(thread_id: str) -> AsyncIterator[None]:
         lock = thread_lock(thread_id)
         if lock.locked():
             raise HTTPException(status_code=409, detail="A turn is already in progress")
         async with lock:
+            try:
+                yield
+            except ThreadNotFound:
+                app.state.thread_locks.pop(thread_id, None)
+                raise HTTPException(
+                    status_code=404, detail=f"Thread '{thread_id}' not found"
+                ) from None
+            except WorldNotFound as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from None
+            except EditPending as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+
+    @asynccontextmanager
+    async def editable_story(st: Storyteller, user_id: str, thread_id: str):
+        """Yield a detached story from the serialized state while holding the turn lock."""
+        await require_state(st, user_id, thread_id)
+        async with thread_write(thread_id):
             state = await require_state(st, user_id, thread_id)
             if state["awaiting_feedback"]:
                 raise HTTPException(
@@ -408,26 +432,14 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         st: StorytellerDep,
         x_user_id: UserIdHeader = "1",
     ) -> dict:
-        lock = thread_lock(thread_id)
-        if lock.locked():
-            raise HTTPException(status_code=409, detail="A turn is already in progress")
-        async with lock:
-            try:
+        try:
+            async with thread_write(thread_id):
                 result = await st.rewind_to_user_message(x_user_id, thread_id, body.user_message_id)
-            except ThreadNotFound:
-                app.state.thread_locks.pop(thread_id, None)
-                raise HTTPException(
-                    status_code=404, detail=f"Thread '{thread_id}' not found"
-                ) from None
-            except KeyError:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Message '{body.user_message_id}' not found",
-                ) from None
-            state = result.view.model_dump(mode="json")
-            if result.save_warning:
-                state["save_warning"] = result.save_warning
-            return state
+        except KeyError:
+            raise HTTPException(
+                status_code=404, detail=f"Message '{body.user_message_id}' not found"
+            ) from None
+        return _mutation_response(result)
 
     @app.patch(
         "/threads/{thread_id}/world",
@@ -440,14 +452,11 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         st: StorytellerDep,
         x_user_id: UserIdHeader = "1",
     ) -> dict:
-        async with editable_story(st, x_user_id, thread_id) as story:
-            assert story.world is not None
-            world = body.world.model_copy(update={"image": story.world.image})
-            updated = story.model_copy(
-                update={"world": world, "world_locked_fields": body.world_locked_fields}
+        async with thread_write(thread_id):
+            result = await st.update_world(
+                body.world, x_user_id, thread_id, locked_fields=body.world_locked_fields
             )
-            warning = await st.update_story(updated, x_user_id, thread_id)
-            return await require_state(st, x_user_id, thread_id, save_warning=warning)
+        return _mutation_response(result)
 
     @app.patch(
         "/threads/{thread_id}/characters/{object_id}",

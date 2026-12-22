@@ -64,6 +64,18 @@ class World(BaseModel):
         return _image_subject(self, "description")
 
 
+def validate_lock_fields(names: list[str], model: type[World | Character]) -> list[str]:
+    """Only editable text fields may be locked."""
+    unknown = [name for name in names if name == "image" or name not in model.model_fields]
+    if unknown:
+        raise ValueError(f"Unknown lock fields: {', '.join(unknown)}")
+    return list(names)
+
+
+class WorldNotFound(ValueError):
+    """The story does not yet have a world to edit."""
+
+
 class CharacterObject(BaseObject):
     character: Character = Field(default_factory=Character)
     locked_fields: list[str] = Field(default_factory=list)
@@ -103,6 +115,25 @@ class Story(BaseModel):
     summary: str = Field("None")
     events: list[StoryEvent] = Field(default_factory=list)
     turn_summaries: list[TurnSummary] = Field(default_factory=list)
+
+    def update_world(
+        self,
+        world: World,
+        locked_fields: list[str] | None = None,
+        *,
+        replace_image: bool = False,
+    ) -> "Story":
+        """Replace text and locks, keeping the attachment unless explicitly edited."""
+        if self.world is None:
+            raise WorldNotFound("No world yet. Create one in Chat first.")
+        if not replace_image:
+            world = world.model_copy(update={"image": self.world.image})
+        return self.model_copy(
+            update={
+                "world": world,
+                "world_locked_fields": validate_lock_fields(locked_fields or [], World),
+            }
+        )
 
     def add_character(
         self,

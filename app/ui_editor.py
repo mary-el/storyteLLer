@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
+from typing import Any
 
 import streamlit as st
 from pydantic import BaseModel
 
 from app import image_generation, images
-from app.state.schemas import Character, CharacterObject, Story, World
+from app.graph import EditPending, ThreadNotFound
+from app.state.schemas import (
+    Character,
+    CharacterObject,
+    MutationResult,
+    Story,
+    World,
+    WorldNotFound,
+)
 from app.ui_images import render_downloadable_image
 
 EDITOR_OPEN = "editor_open"
@@ -16,6 +26,40 @@ _GENERATION_NOTICE = "Your text and lock edits are still unsaved."
 _EDITOR_NOTICE = "editor_notice"
 _PENDING_DELETE = "pending_character_delete"
 _PENDING_LEAVE = "pending_editor_leave"
+
+
+def _finish_save(
+    warning: str | None,
+    success_message: str,
+    *,
+    image_revision: str | None = None,
+    reset_prompt: bool = False,
+) -> None:
+    if image_revision is not None:
+        st.session_state[image_revision] = st.session_state.get(image_revision, 0) + 1
+        st.session_state.pop(f"{image_revision}:clear", None)
+        if reset_prompt:
+            prompt_revision = f"{image_revision}:prompt_revision"
+            st.session_state[prompt_revision] = st.session_state.get(prompt_revision, 0) + 1
+    st.session_state.save_warning = warning
+    if warning is None:
+        st.toast(success_message)
+    st.rerun()
+
+
+def _commit_edit(
+    request: Coroutine[Any, Any, MutationResult],
+    success_message: str,
+    image_revision: str | None = None,
+) -> None:
+    try:
+        result = asyncio.run(request)
+    except ThreadNotFound:
+        st.error("This story is no longer available.")
+    except (EditPending, WorldNotFound) as exc:
+        st.error(str(exc))
+    else:
+        _finish_save(result.save_warning, success_message, image_revision=image_revision)
 
 
 def _save(
@@ -30,16 +74,7 @@ def _save(
             story, st.session_state.user_id, st.session_state.thread_id
         )
     )
-    if image_revision is not None:
-        st.session_state[image_revision] = st.session_state.get(image_revision, 0) + 1
-        st.session_state.pop(f"{image_revision}:clear", None)
-        if reset_prompt:
-            prompt_revision = f"{image_revision}:prompt_revision"
-            st.session_state[prompt_revision] = st.session_state.get(prompt_revision, 0) + 1
-    st.session_state.save_warning = warning
-    if warning is None:
-        st.toast(success_message)
-    st.rerun()
+    _finish_save(warning, success_message, image_revision=image_revision, reset_prompt=reset_prompt)
 
 
 def _model_fields(
@@ -204,7 +239,6 @@ def _edit_fields(
     if not submitted or disabled:
         return dirty, None
 
-    values["image"] = record.image
     image_changed = not image_disabled and (upload is not None or clear)
     return dirty, {
         "action": "save",
@@ -235,10 +269,15 @@ def _apply_edit(story: Story, edit: dict, character: CharacterObject | None = No
     if revision is not None and not _prepare_image(story.story_id, edit):
         return
     if character is None:
-        updated = story.model_copy(
-            update={"world": World(**values), "world_locked_fields": edit["locked"]}
+        request = st.session_state.storyteller.update_world(
+            World(**values),
+            st.session_state.user_id,
+            st.session_state.thread_id,
+            locked_fields=edit["locked"],
+            replace_image=revision is not None,
         )
-        message = "World saved"
+        _commit_edit(request, "World saved", revision)
+        return
     else:
         replacement = Character(**values)
         updated = story.update_character(character.object_id, replacement, edit["locked"])

@@ -175,8 +175,9 @@ def test_legacy_world_snapshot_is_only_removed_from_model_context(monkeypatch, t
 
     async def play():
         await storyteller.load(persistence.load_story(path), "player")
-        edited = story.model_copy(update={"world": World(name="New Isle")})
-        await storyteller.update_story(edited, "player")
+        result = await storyteller.update_world(World(name="New Isle"), "player")
+        assert result.view.story.world.name == "New Isle"
+        assert result.save_warning is None
         assert await storyteller.tell("Land", "player") == "You land."
 
     asyncio.run(play())

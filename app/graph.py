@@ -1,7 +1,7 @@
 """Storyteller session operations backed by a LangGraph checkpoint."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 from langchain_core.messages import (
@@ -32,6 +32,7 @@ from app.state.schemas import (
     SessionView,
     Story,
     World,
+    WorldNotFound,
     coerce_story,
 )
 from app.story_workflow import FINALIZE_TURN, build_story_graph
@@ -48,6 +49,10 @@ from app.utils import (
 
 class ThreadNotFound(KeyError):
     """The requested thread has no checkpoint."""
+
+
+class EditPending(RuntimeError):
+    """A chat step needs feedback before the story can be edited."""
 
 
 def _thread_config(user_id: str, thread_id: str | None) -> RunnableConfig:
@@ -328,6 +333,40 @@ class Storyteller:
         _, warning = await self._update_and_save(config, {"story": story})
         return warning
 
+    async def _commit_mutation(self, config: RunnableConfig, update: dict) -> MutationResult:
+        committed, warning = await self._update_and_save(config, update)
+        return MutationResult(view=self._session_view(committed), save_warning=warning)
+
+    async def _edit_story(
+        self, user_id: str, thread_id: str | None, edit: Callable[[Story], Story]
+    ) -> MutationResult:
+        config = _thread_config(user_id, thread_id)
+        snap = await self.graph.aget_state(config)
+        if not snap.values:
+            raise ThreadNotFound(thread_id or user_id)
+        if snap.interrupts:
+            raise EditPending("Finish the current step in Chat before editing.")
+        story = coerce_story(snap.values.get("story"))
+        if story is None or story.world is None:
+            raise WorldNotFound("No world yet. Create one in Chat first.")
+        return await self._commit_mutation(config, {"story": edit(story)})
+
+    async def update_world(
+        self,
+        world: World,
+        user_id: str,
+        thread_id: str | None = None,
+        *,
+        locked_fields: list[str] | None = None,
+        replace_image: bool = False,
+    ) -> MutationResult:
+        """Commit a world edit, including an optional staged attachment change."""
+        return await self._edit_story(
+            user_id,
+            thread_id,
+            lambda story: story.update_world(world, locked_fields, replace_image=replace_image),
+        )
+
     def _image_settings(self):
         """Return the image generation settings, or raise when generation is unavailable."""
         settings = self.config.image_generation
@@ -434,5 +473,4 @@ class Storyteller:
         }
         if story is not None:
             update["story"] = rewound_story(story, cut_turn)
-        committed, warning = await self._update_and_save(config, update)
-        return MutationResult(view=self._session_view(committed), save_warning=warning)
+        return await self._commit_mutation(config, update)

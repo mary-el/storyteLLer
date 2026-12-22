@@ -9,6 +9,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_openai import ChatOpenAI
 from openai import AsyncOpenAI
 from PIL import Image
 
@@ -550,13 +551,20 @@ def test_put_image_retries_after_autosave_failure(client, storyteller, saved_cas
     assert saved["story"]["world"]["image"] == result["story"]["world"]["image"]
 
 
-def test_patch_world_replaces_world_and_saves(client, storyteller, saved_cast):
+def test_patch_world_replaces_world_and_saves(client, storyteller, saved_cast, monkeypatch):
     thread_id = _resume(client, saved_cast.story_id)
+    reads = AsyncMock(wraps=storyteller.graph.aget_state)
+    monkeypatch.setattr(storyteller.graph, "aget_state", reads)
     resp = client.patch(
         f"/threads/{thread_id}/world",
-        json={"world": {"name": "New Eldoria"}, "world_locked_fields": ["name"]},
+        json={
+            "world": {"name": "New Eldoria", "image": "untrusted.png"},
+            "world_locked_fields": ["name"],
+        },
     )
     assert resp.status_code == 200
+    assert reads.await_count <= 2
+    assert resp.json() == client.get(f"/threads/{thread_id}/state").json()
     story = resp.json()["story"]
     assert story["world"]["name"] == "New Eldoria"
     assert story["world"]["description"] == "Unknown"
@@ -631,6 +639,26 @@ def test_patch_409_when_turn_in_progress(app, client, saved_cast):
     )
     assert resp.status_code == 409
     assert client.get(f"/threads/{thread_id}/state").json()["story"]["world"]["name"] == "Eldoria"
+
+
+@pytest.fixture
+def paused_thread(client, monkeypatch):
+    async def draft(self, messages):
+        return AIMessage(content="A misty island.")
+
+    monkeypatch.setattr(ChatOpenAI, "ainvoke", draft)
+    thread_id = client.post("/threads").json()["thread_id"]
+    client.post(f"/threads/{thread_id}/turns", json={"message": "An island"})
+    assert client.get(f"/threads/{thread_id}/state").json()["awaiting_feedback"]
+    return thread_id
+
+
+def test_world_edit_409_during_wizard(client, paused_thread):
+    thread = f"/threads/{paused_thread}"
+    before = client.get(f"{thread}/state").json()
+    resp = client.patch(f"{thread}/world", json={"world": {"name": "Blocked"}})
+    assert resp.status_code == 409
+    assert client.get(f"{thread}/state").json() == before
 
 
 def test_patch_409_when_awaiting_feedback(app, client, saved_cast, monkeypatch):

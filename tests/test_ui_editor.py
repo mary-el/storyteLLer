@@ -105,21 +105,22 @@ def test_world_save_failure_reports_the_in_memory_edit(storyteller, tmp_path, mo
         patch.setattr(persistence, "save_story", disk_failure)
         at.file_uploader[0].upload("world.png", _png(), "image/png")
         at.text_input[0].set_value("New Ithaca")
+        at.checkbox[0].check()
         _button(at, "Save world").click().run()
 
     assert not at.exception
     assert "in memory only" in at.warning[0].value
     assert not at.get("toast")
-    world = _current(storyteller).world
+    edited = _current(storyteller)
+    assert edited.world_locked_fields == ["name"]
+    world = edited.world
     assert world.name == "New Ithaca"
     assert images.find_image(tmp_path, story.story_id, world.image)[0].read_bytes() == _png()
 
     _button(at, "Save world").click().run()
     assert not at.warning
     path = tmp_path / f"{story.story_id}.json"
-    saved_world = persistence.load_story(path)["story"]["world"]
-    assert saved_world["name"] == "New Ithaca"
-    assert saved_world["image"] == world.image
+    assert persistence.load_story(path)["story"] == edited.model_dump(mode="json")
 
 
 def test_world_image_replace_and_clear_persists(storyteller, tmp_path):
