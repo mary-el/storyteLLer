@@ -132,13 +132,62 @@ def test_world_wizard_resumes_and_enters_story_play(monkeypatch, tmp_path, openi
     assert state["story"]["world"]["image"] is None
     (extraction_seed,) = extraction_seeds
     assert "image" not in extraction_seed
-    assert any("SYSTEM_EVENT: OBJECT_CREATED" in prompt for prompt in narrator_context)
+    assert "SYSTEM_EVENT: OBJECT_CREATED: World" in narrator_context
+    saved = persistence.load_story(tmp_path / f"{state['story']['story_id']}.json")
+    system_messages = [
+        m.content
+        for m in persistence.reconstruct_messages(saved["messages"])
+        if isinstance(m, SystemMessage)
+    ]
+    assert system_messages == ["SYSTEM_EVENT: OBJECT_CREATED: World"]
     assert all('"image"' not in prompt for prompt in narrator_context)
     assert state["turn"] == 2
     assert [message["content"] for message in state["messages"] if message["role"] == "user"] == [
         "A misty island",
         "That draft looks good.",
     ]
+
+
+def test_legacy_world_snapshot_is_only_removed_from_model_context(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    prefix = "SYSTEM_EVENT: OBJECT_CREATED: "
+    old_world = prefix + '{"object_id":"1","world":{"name":"Old Isle"}}'
+    character = prefix + '{"object_id":"2","character":{"name":"Ada"}}'
+    player_text = prefix + '{"world":{"name":"A quoted example"}}'
+    story = Story(world=World(name="Old Isle"))
+    messages = [
+        HumanMessage(content=player_text),
+        SystemMessage(content=old_world, id="creation"),
+        SystemMessage(content=character),
+    ]
+    path = persistence.save_story(story, messages, "story", "old", tmp_path)
+    prompts = {}
+
+    async def invoke(llm, schema, messages):
+        prompts[schema] = "\n".join(m.content for m in messages)
+        if schema is StoryResponse:
+            return StoryResponse(response="You land.", add_event=True)
+        return EventResponse(summary="Arrived.")
+
+    monkeypatch.setattr("app.graph.invoke_structured", invoke)
+    config = load_app_config().model_copy(update={"saves_dir": str(tmp_path)})
+    storyteller = Storyteller(config=config)
+
+    async def play():
+        await storyteller.load(persistence.load_story(path), "player")
+        edited = story.model_copy(update={"world": World(name="New Isle")})
+        await storyteller.update_story(edited, "player")
+        assert await storyteller.tell("Land", "player") == "You land."
+
+    asyncio.run(play())
+    assert "New Isle" in prompts[StoryResponse]
+    for prompt in (prompts[StoryResponse], prompts[EventResponse]):
+        assert "Old Isle" not in prompt
+        assert "SYSTEM_EVENT: OBJECT_CREATED: World" in prompt
+        assert character in prompt
+        assert player_text in prompt
+    saved = persistence.reconstruct_messages(persistence.load_story(path)["messages"])
+    assert next(m.content for m in saved if m.id == "creation") == old_world
 
 
 @pytest.mark.parametrize(

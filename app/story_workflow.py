@@ -17,8 +17,15 @@ from pydantic import BaseModel
 
 from app.config import AppConfig
 from app.history import user_messages
-from app.state.schemas import Story, StoryEvent, StorytellerState, TurnSummary, WorldObject
-from app.utils import EventResponse, StoryResponse, logger, message_text, trim_history
+from app.state.schemas import Story, StoryEvent, StorytellerState, TurnSummary
+from app.utils import (
+    WORLD_CREATED,
+    EventResponse,
+    StoryResponse,
+    logger,
+    message_text,
+    trim_history,
+)
 
 FINALIZE_TURN = "finalize_turn"
 
@@ -91,9 +98,8 @@ def finalize_world_node(state: StorytellerState) -> StorytellerState:
     if world is None:
         raise RuntimeError("World wizard finished without an extracted world")
     story = state.get("story") or Story()
-    world_event = WorldObject(world=world).model_dump_json(exclude={"world": {"image"}})
     return {
-        "messages": [SystemMessage(content=f"SYSTEM_EVENT: OBJECT_CREATED: {world_event}")],
+        "messages": [SystemMessage(content=WORLD_CREATED)],
         "generated_world": None,
         "world_status": None,
         "story": story.model_copy(update={"world": world}),

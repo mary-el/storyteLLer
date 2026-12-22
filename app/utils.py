@@ -1,12 +1,15 @@
+import json
 import re
 from typing import TypeVar
 
 import tiktoken
-from langchain_core.messages import AIMessage, trim_messages
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, trim_messages
 from loguru import logger
 from pydantic import BaseModel, Field
 
 STRUCTURED_OUTPUT_ERROR = "Sorry, the narrator failed to respond. Please try again."
+_OBJECT_CREATED = "SYSTEM_EVENT: OBJECT_CREATED: "
+WORLD_CREATED = _OBJECT_CREATED + "World"
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -71,6 +74,22 @@ def count_tokens(messages: list) -> int:
     return sum(4 + len(_TOKEN_ENCODING.encode(getattr(m, "content", ""))) for m in messages)
 
 
+def _model_message(message: BaseMessage) -> BaseMessage:
+    """Keep the live world authoritative without rewriting older transcripts."""
+    if not isinstance(message, SystemMessage) or not isinstance(message.content, str):
+        return message
+    if not message.content.startswith(_OBJECT_CREATED + "{"):
+        return message
+    # Older saves used the same prefix for both world and character snapshots.
+    try:
+        payload = json.loads(message.content.removeprefix(_OBJECT_CREATED))
+    except json.JSONDecodeError:
+        return message
+    if isinstance(payload, dict) and "world" in payload:
+        return message.model_copy(update={"content": WORLD_CREATED})
+    return message
+
+
 def trim_history(
     messages: list,
     max_tokens: int,
@@ -79,7 +98,7 @@ def trim_history(
 ) -> list:
     """Keep the newest messages that fit in ``max_tokens``."""
     return trim_messages(
-        messages,
+        [_model_message(message) for message in messages],
         max_tokens=max_tokens,
         token_counter=count_tokens,
         strategy="last",
