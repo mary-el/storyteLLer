@@ -255,13 +255,11 @@ def test_rewrite_fills_composer_and_confirm_truncates_before_reply(storyteller, 
     assert _transcript(at) == expected
     assert len(at.chat_input) == 1
 
-    snap = asyncio.run(
-        storyteller.graph.aget_state({"configurable": {"user_id": "1", "thread_id": "t1"}})
-    )
-    assert snap.values["messages"][0].id == "greet"
-    assert snap.values["story"].world.name == "Ithaca"
-    assert snap.values["story"].characters[0].character.name == "Odysseus"
-    assert snap.values["story"].world_locked_fields == ["name"]
+    view = asyncio.run(storyteller.get_session_view("1", "t1"))
+    assert view.messages[0].id == "greet"
+    assert view.story.world.name == "Ithaca"
+    assert view.story.characters[0].character.name == "Odysseus"
+    assert view.story.world_locked_fields == ["name"]
 
 
 def test_cancel_rewrite_restores_chat_input(storyteller):
@@ -391,13 +389,14 @@ def test_rewrite_second_feedback_while_the_world_wizard_is_paused(storyteller, m
     monkeypatch.setattr(ChatOpenAI, "ainvoke", describe_world)
     at = _app(storyteller).run()
     at.chat_input[0].set_value("An island").run()
-    first = asyncio.run(storyteller.get_state("1", "t1"))
+    first = asyncio.run(storyteller.get_session_view("1", "t1"))
 
     at.chat_input[0].set_value("Add a harbor").run()
-    before = asyncio.run(storyteller.get_state("1", "t1"))
-    assert before["turn"] == 2
-    assert before["messages"][:-2] == first["messages"]
-    removed_id = before["messages"][-2]["id"]
+    before = asyncio.run(storyteller.get_session_view("1", "t1"))
+    assert before.turn == 2
+    assert before.messages[:-2] == first.messages
+    assert before.pending_prompt == drafts["Add a harbor"]
+    removed_id = before.messages[-2].id
 
     next(button for button in at.button if button.key == f"rewrite_{removed_id}").click().run()
     assert at.text_area[0].value == "Add a harbor"
@@ -406,11 +405,12 @@ def test_rewrite_second_feedback_while_the_world_wizard_is_paused(storyteller, m
     next(button for button in at.button if button.key == "confirm_rewrite").click().run()
     assert not at.exception
 
-    after = asyncio.run(storyteller.get_state("1", "t1"))
-    assert after["awaiting_feedback"] is True
-    assert after["turn"] == 2
-    assert after["messages"][:-2] == first["messages"]
-    assert after["messages"][-2]["id"] != removed_id
+    after = asyncio.run(storyteller.get_session_view("1", "t1"))
+    assert after.awaiting_feedback is True
+    assert after.pending_prompt == drafts["Add a lighthouse"]
+    assert after.turn == 2
+    assert after.messages[:-2] == first.messages
+    assert after.messages[-2].id != removed_id
     assert _transcript(at)[-2:] == [
         ("user", "Add a lighthouse"),
         ("assistant", "The island now has a lighthouse."),

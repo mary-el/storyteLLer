@@ -23,7 +23,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from app import image_generation, images, persistence
 from app.graph import Storyteller
 from app.startup import startup
-from app.state.schemas import Character, Story, World, coerce_story
+from app.state.schemas import Character, ChatMessage, Story, World, coerce_story
 from app.utils import logger
 
 _DEFAULT_CORS_ORIGINS = "http://localhost:5173"
@@ -66,12 +66,6 @@ class ImageGenerateRequest(BaseModel):
 
 class ImagePrompt(BaseModel):
     prompt: str
-
-
-class ChatMessage(BaseModel):
-    role: str
-    content: str
-    id: str
 
 
 class ThreadState(BaseModel):

@@ -8,7 +8,7 @@ import streamlit as st
 from pydantic import BaseModel
 
 from app import image_generation, images
-from app.state.schemas import Character, CharacterObject, Story, World, coerce_story
+from app.state.schemas import Character, CharacterObject, Story, World
 from app.ui_images import render_downloadable_image
 
 EDITOR_OPEN = "editor_open"
@@ -16,19 +16,6 @@ _GENERATION_NOTICE = "Your text and lock edits are still unsaved."
 _EDITOR_NOTICE = "editor_notice"
 _PENDING_DELETE = "pending_character_delete"
 _PENDING_LEAVE = "pending_editor_leave"
-
-
-def _config() -> dict:
-    return {
-        "configurable": {
-            "user_id": st.session_state.user_id,
-            "thread_id": st.session_state.thread_id,
-        }
-    }
-
-
-def _snapshot():
-    return asyncio.run(st.session_state.storyteller.graph.aget_state(_config()))
 
 
 def _save(
@@ -378,16 +365,20 @@ def render() -> None:
         st.warning(warning)
     if notice := st.session_state.pop(_EDITOR_NOTICE, None):
         st.warning(notice)
-    snap = _snapshot()
-    story = coerce_story((snap.values or {}).get("story"))
-    if story is None or story.world is None:
+    view = asyncio.run(
+        st.session_state.storyteller.get_session_view(
+            st.session_state.user_id, st.session_state.thread_id
+        )
+    )
+    story = view.story if view else None
+    if view is None or story is None or story.world is None:
         st.caption("No world yet. Create one in Chat first.")
         if st.button("Back to Chat"):
             _leave_editor(story.story_id if story is not None else None)
             st.rerun()
         return
 
-    disabled = bool(snap.interrupts)
+    disabled = view.awaiting_feedback
     if disabled:
         st.info("Finish the current step in Chat before editing.")
 

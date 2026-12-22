@@ -153,6 +153,23 @@ class Story(BaseModel):
         )
 
 
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+    id: str
+
+
+class SessionView(BaseModel):
+    """Display state for one thread, including any paused world wizard."""
+
+    phase: StoryStep
+    turn: int
+    story: Story | None
+    awaiting_feedback: bool
+    pending_prompt: str | None
+    messages: list[ChatMessage]
+
+
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 

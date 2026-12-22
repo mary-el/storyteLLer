@@ -12,7 +12,7 @@ import streamlit as st
 from app import persistence, ui_editor
 from app.graph import Storyteller
 from app.startup import startup
-from app.state.schemas import coerce_story
+from app.state.schemas import ChatMessage, Story
 from app.ui_images import render_saved_image
 from app.utils import STRUCTURED_OUTPUT_ERROR, logger, split_thinking, strip_thinking
 
@@ -113,7 +113,7 @@ def _render_load_section() -> None:
                     st.rerun()
 
 
-def _render_sidebar(story, phase: str) -> None:
+def _render_sidebar(story: Story | None, phase: str) -> None:
     saves_dir = st.session_state.storyteller.saves_dir
     with st.sidebar:
         st.title("storyteLLer")
@@ -168,22 +168,22 @@ def _render_sidebar(story, phase: str) -> None:
 # ── main ──────────────────────────────────────────────────────────────────────
 
 
-def _render_history(messages: list[dict], pending_prompt: str | None) -> None:
+def _render_history(messages: list[ChatMessage], pending_prompt: str | None) -> None:
     rewriting_id = st.session_state.get("rewrite_message_id")
     for msg in messages:
-        message_id = msg["id"]
+        message_id = msg.id
         if rewriting_id and message_id == rewriting_id:
             break
-        with st.chat_message(msg["role"]):
-            if msg["role"] == "assistant":
-                _render_assistant_message(*_parse_response(msg["content"]))
+        with st.chat_message(msg.role):
+            if msg.role == "assistant":
+                _render_assistant_message(*_parse_response(msg.content))
                 continue
             if not message_id or rewriting_id:
-                st.markdown(msg["content"])
+                st.markdown(msg.content)
                 continue
             text_col, rewrite_col = st.columns([15, 1], vertical_alignment="center")
             with text_col:
-                st.markdown(msg["content"])
+                st.markdown(msg.content)
             with rewrite_col:
                 if st.button(
                     "✍",
@@ -192,18 +192,15 @@ def _render_history(messages: list[dict], pending_prompt: str | None) -> None:
                     type="tertiary",
                 ):
                     st.session_state.rewrite_message_id = message_id
-                    st.session_state.rewrite_draft = msg["content"]
+                    st.session_state.rewrite_draft = msg.content
                     st.session_state.rewrite_confirm = False
                     st.session_state.rewrite_scroll = True
                     st.rerun()
 
     if pending_prompt and not rewriting_id:
         last = messages[-1] if messages else None
-        if not (
-            last
-            and last["role"] == "assistant"
-            and strip_thinking(last["content"]) == pending_prompt
-        ):
+        shown = last and last.role == "assistant" and strip_thinking(last.content) == pending_prompt
+        if not shown:
             st.info(pending_prompt)
 
 
@@ -324,18 +321,18 @@ def chat_page() -> None:
     _consume_rewrite_clear()
     storyteller = st.session_state.storyteller
     thread_id = _thread_id()
-    state = asyncio.run(storyteller.get_state(_USER_ID, thread_id, include_raw_text=True))
-    if state is None:
+    view = asyncio.run(storyteller.get_session_view(_USER_ID, thread_id, include_raw_text=True))
+    if view is None:
         asyncio.run(storyteller.init(_USER_ID, thread_id))
-        state = asyncio.run(storyteller.get_state(_USER_ID, thread_id, include_raw_text=True))
-        assert state is not None
+        view = asyncio.run(storyteller.get_session_view(_USER_ID, thread_id, include_raw_text=True))
+        assert view is not None
 
-    _render_sidebar(coerce_story(state["story"]), state["phase"])
+    _render_sidebar(view.story, view.phase)
 
     st.header("storyteLLer", divider="gray")
     if warning := st.session_state.get("save_warning"):
         st.warning(warning)
-    _render_history(state["messages"], state["pending_prompt"])
+    _render_history(view.messages, view.pending_prompt)
     _render_composer()
 
 

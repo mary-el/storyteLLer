@@ -92,8 +92,8 @@ async def interactive_conversation(storyteller: Storyteller, user_id: str) -> No
             command = user_input.casefold()
             should_exit = command in {"exit", "quit", "q"}
             if command == "done" and not retrying_done:
-                state = await storyteller.get_state(user_id)
-                should_exit = state is None or not state["awaiting_feedback"]
+                view = await storyteller.get_session_view(user_id)
+                should_exit = view is None or not view.awaiting_feedback
             if should_exit:
                 print("\nFinishing conversation...")
                 break

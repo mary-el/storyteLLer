@@ -142,7 +142,39 @@ class TestReplyText:
 
 class TestGetState:
     def test_unknown_thread_is_none(self, storyteller):
+        assert asyncio.run(storyteller.get_session_view("1", "nope")) is None
         assert asyncio.run(storyteller.get_state("1", "nope")) is None
+
+    def test_typed_view_and_serialized_state_share_the_same_transcript(self, storyteller):
+        data = _save_data("Alpha")
+        raw = "<think>Planning.</think> Welcome to Alpha."
+        data["messages"] = [
+            message_to_dict(HumanMessage(content="Enter", id="enter")),
+            message_to_dict(SystemMessage(content="Internal event", id="event")),
+            message_to_dict(AIMessage(content=raw, id="reply")),
+        ]
+
+        async def run():
+            await storyteller.load(data, "1", "t1")
+            view = await storyteller.get_session_view("1", "t1")
+            unfiltered = await storyteller.get_session_view("1", "t1", include_raw_text=True)
+            assert await storyteller.get_state("1", "t1") == view.model_dump(mode="json")
+            assert await storyteller.get_state("1", "t1", include_raw_text=True) == (
+                unfiltered.model_dump(mode="json")
+            )
+            return view, unfiltered
+
+        view, unfiltered = asyncio.run(run())
+        assert view.phase == "story"
+        assert view.turn == 1
+        assert view.story.world.name == "Alpha"
+        assert view.pending_prompt is None
+        assert not view.awaiting_feedback
+        assert [(m.id, m.role, m.content) for m in view.messages] == [
+            ("enter", "user", "Enter"),
+            ("reply", "assistant", "Welcome to Alpha."),
+        ]
+        assert unfiltered.messages[-1].content == raw
 
     def test_greeting_thread(self, storyteller):
         async def run():

@@ -25,7 +25,7 @@ from app.agents.character_agent import CharacterAgent
 from app.agents.world_gen import WorldGenerator
 from app.config import AppConfig, load_app_config
 from app.history import rewound_story, user_messages
-from app.state.schemas import Character, Story, World, coerce_story
+from app.state.schemas import Character, ChatMessage, SessionView, Story, World, coerce_story
 from app.story_workflow import FINALIZE_TURN, build_story_graph
 from app.story_workflow import finalize_turn_node as _finalize_turn_node
 from app.utils import (
@@ -236,16 +236,10 @@ class Storyteller:
     async def tell(self, query: str, user_id: str, thread_id: str | None = None) -> str:
         return (await self.tell_result(query, user_id, thread_id))["text"]
 
-    async def get_state(
-        self, user_id: str, thread_id: str | None = None, *, include_raw_text: bool = False
-    ) -> dict | None:
-        """Snapshot of a thread for display; None if the thread has never run."""
-        snap = await self.graph.aget_state(_thread_config(user_id, thread_id), subgraphs=True)
-        values = snap.values or {}
-        if not values:
-            return None
+    def _session_view(self, snap: StateSnapshot, *, include_raw_text: bool = False) -> SessionView:
+        values = snap.values
         messages = _checkpoint_messages(snap)
-        history: list[dict] = []
+        history: list[ChatMessage] = []
         for message in messages:
             if isinstance(message, HumanMessage):
                 role = "user"
@@ -256,18 +250,31 @@ class Storyteller:
             content = message_text(message)
             text = str(content) if include_raw_text else strip_thinking(content)
             if text:
-                history.append({"role": role, "content": text, "id": message.id or ""})
-        story = coerce_story(values.get("story"))
-        return {
-            "phase": values.get("phase", "world"),
-            "turn": len(user_messages(messages)),
-            "story": story.model_dump(mode="json") if story else None,
-            "awaiting_feedback": bool(snap.interrupts),
-            "pending_prompt": (
-                self._reply_text(values, snap.interrupts) if snap.interrupts else None
-            ),
-            "messages": history,
-        }
+                history.append(ChatMessage(role=role, content=text, id=message.id or ""))
+        return SessionView(
+            phase=values.get("phase", "world"),
+            turn=len(user_messages(messages)),
+            story=coerce_story(values.get("story")),
+            awaiting_feedback=bool(snap.interrupts),
+            pending_prompt=self._reply_text(values, snap.interrupts) if snap.interrupts else None,
+            messages=history,
+        )
+
+    async def get_session_view(
+        self, user_id: str, thread_id: str | None = None, *, include_raw_text: bool = False
+    ) -> SessionView | None:
+        """Return the thread for display, or None if it has never run."""
+        snap = await self.graph.aget_state(_thread_config(user_id, thread_id), subgraphs=True)
+        if not snap.values:
+            return None
+        return self._session_view(snap, include_raw_text=include_raw_text)
+
+    async def get_state(
+        self, user_id: str, thread_id: str | None = None, *, include_raw_text: bool = False
+    ) -> dict | None:
+        """Return the JSON-compatible representation of the session view."""
+        view = await self.get_session_view(user_id, thread_id, include_raw_text=include_raw_text)
+        return view.model_dump(mode="json") if view is not None else None
 
     async def load(self, save_data: dict, user_id: str, thread_id: str | None = None) -> None:
         """Restore a saved session into this Storyteller, replacing in-memory state."""
