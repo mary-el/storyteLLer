@@ -374,14 +374,15 @@ class TestRewindToUserMessage:
 
         async def run():
             await saving.load(_rewind_save(), "1", "t1")
-            await saving.rewind_to_user_message("1", "t1", "msg-2")
-            return await saving.graph.aget_state(_config("t1"))
+            result = await saving.rewind_to_user_message("1", "t1", "msg-2")
+            assert result.save_warning is None
+            assert result.view == await saving.get_session_view("1", "t1")
+            return result.view
 
-        snap = asyncio.run(run())
-        values = snap.values
-        story = values["story"]
-        assert [m.id for m in values["messages"]] == ["greet", "msg-0", "msg-1", "ai-1", "sys-1"]
-        assert len([m for m in values["messages"] if isinstance(m, HumanMessage)]) == 2
+        view = asyncio.run(run())
+        story = view.story
+        assert [m.id for m in view.messages] == ["greet", "msg-0", "msg-1", "ai-1"]
+        assert view.turn == 2
         assert story.summary == "A voyage"
         assert story.title == "Voyage"
         assert story.events == [StoryEvent(turn=2, event="Set sail.")]
@@ -408,13 +409,13 @@ class TestRewindToUserMessage:
     def test_message_without_snapshot_clears_events_and_summaries(self, storyteller):
         async def run():
             await storyteller.load(_rewind_save(), "1", "t1")
-            await storyteller.rewind_to_user_message("1", "t1", "msg-0")
-            return await storyteller.graph.aget_state(_config("t1"))
+            return await storyteller.rewind_to_user_message("1", "t1", "msg-0")
 
-        snap = asyncio.run(run())
-        story = snap.values["story"]
-        assert [m.id for m in snap.values["messages"]] == ["greet"]
-        assert not any(isinstance(m, HumanMessage) for m in snap.values["messages"])
+        result = asyncio.run(run())
+        assert result.save_warning is None
+        story = result.view.story
+        assert [m.id for m in result.view.messages] == ["greet"]
+        assert result.view.turn == 0
         assert story.summary == "None"
         assert story.title == "Untitled"
         assert story.events == []

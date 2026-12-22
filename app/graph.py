@@ -25,7 +25,15 @@ from app.agents.character_agent import CharacterAgent
 from app.agents.world_gen import WorldGenerator
 from app.config import AppConfig, load_app_config
 from app.history import rewound_story, user_messages
-from app.state.schemas import Character, ChatMessage, SessionView, Story, World, coerce_story
+from app.state.schemas import (
+    Character,
+    ChatMessage,
+    MutationResult,
+    SessionView,
+    Story,
+    World,
+    coerce_story,
+)
 from app.story_workflow import FINALIZE_TURN, build_story_graph
 from app.story_workflow import finalize_turn_node as _finalize_turn_node
 from app.utils import (
@@ -36,6 +44,10 @@ from app.utils import (
     strip_thinking,
     visible_response,
 )
+
+
+class ThreadNotFound(KeyError):
+    """The requested thread has no checkpoint."""
 
 
 def _thread_config(user_id: str, thread_id: str | None) -> RunnableConfig:
@@ -300,17 +312,21 @@ class Storyteller:
             f"Loaded save '{story.title}' (phase={phase}, turn={len(user_messages(messages))})"
         )
 
-    async def _update_and_save(self, config: RunnableConfig, update: dict) -> str | None:
+    async def _update_and_save(
+        self, config: RunnableConfig, update: dict
+    ) -> tuple[StateSnapshot, str | None]:
         # Apply edits as a finished turn so the next message starts from START.
-        await self.graph.aupdate_state(config, update, as_node=FINALIZE_TURN)
-        snap = await self.graph.aget_state(config)
-        return self._auto_save(snap.values, config)
+        committed = await self.graph.aupdate_state(config, update, as_node=FINALIZE_TURN)
+        snap = await self.graph.aget_state(committed)
+        return snap, self._auto_save(snap.values, config)
 
     async def update_story(
         self, story: Story, user_id: str, thread_id: str | None = None
     ) -> str | None:
         """Apply a manual edit and return any save warning."""
-        return await self._update_and_save(_thread_config(user_id, thread_id), {"story": story})
+        config = _thread_config(user_id, thread_id)
+        _, warning = await self._update_and_save(config, {"story": story})
+        return warning
 
     def _image_settings(self):
         """Return the image generation settings, or raise when generation is unavailable."""
@@ -390,14 +406,15 @@ class Storyteller:
 
     async def rewind_to_user_message(
         self, user_id: str, thread_id: str | None, user_message_id: str
-    ) -> str | None:
-        """Drop a user message and everything after it, returning any save warning.
+    ) -> MutationResult:
+        """Drop a user message and everything after it, returning the committed view.
 
-        Raises KeyError when the id is missing or is not a user message.
+        Raises ThreadNotFound for an unknown thread or KeyError for a missing user message.
         """
         config = _thread_config(user_id, thread_id)
         snap = await self.graph.aget_state(config, subgraphs=True)
-        values = snap.values or {}
+        if not snap.values:
+            raise ThreadNotFound(thread_id or user_id)
         messages = _checkpoint_messages(snap)
         cut = next(
             (
@@ -411,10 +428,11 @@ class Storyteller:
             raise KeyError(user_message_id)
 
         cut_turn = len(user_messages(messages[:cut])) + 1
-        story = coerce_story(values.get("story"))
+        story = coerce_story(snap.values.get("story"))
         update: dict = {
             "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *messages[:cut]],
         }
         if story is not None:
             update["story"] = rewound_story(story, cut_turn)
-        return await self._update_and_save(config, update)
+        committed, warning = await self._update_and_save(config, update)
+        return MutationResult(view=self._session_view(committed), save_warning=warning)

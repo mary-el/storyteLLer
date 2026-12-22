@@ -240,13 +240,14 @@ def _commit_rewrite() -> None:
         return
     message_id = st.session_state.rewrite_message_id
     try:
-        st.session_state.save_warning = asyncio.run(
+        result = asyncio.run(
             st.session_state.storyteller.rewind_to_user_message(_USER_ID, _thread_id(), message_id)
         )
     except KeyError:
         st.error("That message is no longer in the story.")
         return
 
+    st.session_state.save_warning = result.save_warning
     st.session_state.rewrite_clear = True
     _submit_turn(text)
 

@@ -346,6 +346,30 @@ def test_chat_retries_narration_without_showing_failed_turn_in_history(
     assert _transcript(at) == [*prefix, ("user", "go south"), ("assistant", "You sail south.")]
 
 
+def test_rewrite_keeps_rewind_warning_if_replacement_fails(storyteller, tmp_path, monkeypatch):
+    async def narration_failure(llm, schema, messages):
+        raise RuntimeError("provider unavailable")
+
+    def disk_failure(*args, **kwargs):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr("app.graph.invoke_structured", narration_failure)
+    monkeypatch.setattr(persistence, "save_story", disk_failure)
+    storyteller.saves_dir = tmp_path
+    _load_transcript(storyteller)
+    at = _app(storyteller).run()
+    prefix = _transcript(at)[:3]
+    next(button for button in at.button if button.key == "rewrite_msg-2").click().run()
+    at.text_area[0].set_value("go south")
+    next(button for button in at.button if button.key == "send_rewrite").click().run()
+    next(button for button in at.button if button.key == "confirm_rewrite").click().run()
+
+    assert not at.exception
+    assert _transcript(at) == prefix
+    assert "in memory only" in at.warning[0].value
+    assert at.error[0].value == STRUCTURED_OUTPUT_ERROR
+
+
 def test_chat_shows_save_warning_until_the_next_save(storyteller, tmp_path, monkeypatch):
     async def narrate(llm, schema, messages):
         return StoryResponse(response="You sail south.")

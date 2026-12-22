@@ -170,6 +170,13 @@ class SessionView(BaseModel):
     messages: list[ChatMessage]
 
 
+class MutationResult(BaseModel):
+    """The committed in-memory view and any warning from saving it to disk."""
+
+    view: SessionView
+    save_warning: str | None = None
+
+
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 

@@ -21,7 +21,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app import image_generation, images, persistence
-from app.graph import Storyteller
+from app.graph import Storyteller, ThreadNotFound
 from app.startup import startup
 from app.state.schemas import Character, ChatMessage, Story, World, coerce_story
 from app.utils import logger
@@ -408,21 +408,26 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         st: StorytellerDep,
         x_user_id: UserIdHeader = "1",
     ) -> dict:
-        await require_state(st, x_user_id, thread_id)
         lock = thread_lock(thread_id)
         if lock.locked():
             raise HTTPException(status_code=409, detail="A turn is already in progress")
         async with lock:
             try:
-                warning = await st.rewind_to_user_message(
-                    x_user_id, thread_id, body.user_message_id
-                )
+                result = await st.rewind_to_user_message(x_user_id, thread_id, body.user_message_id)
+            except ThreadNotFound:
+                app.state.thread_locks.pop(thread_id, None)
+                raise HTTPException(
+                    status_code=404, detail=f"Thread '{thread_id}' not found"
+                ) from None
             except KeyError:
                 raise HTTPException(
                     status_code=404,
                     detail=f"Message '{body.user_message_id}' not found",
                 ) from None
-            return await require_state(st, x_user_id, thread_id, save_warning=warning)
+            state = result.view.model_dump(mode="json")
+            if result.save_warning:
+                state["save_warning"] = result.save_warning
+            return state
 
     @app.patch(
         "/threads/{thread_id}/world",

@@ -3,6 +3,7 @@ import json
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -97,10 +98,13 @@ def test_user_id_header(client, storyteller, monkeypatch):
     assert seen == ["alice", "1"]
 
 
-def test_unknown_thread_404(client):
+def test_unknown_thread_404(client, app):
     assert client.get("/threads/nope/state").status_code == 404
     assert client.post("/threads/nope/turns", json={"message": "hi"}).status_code == 404
-    assert client.post("/threads/nope/rewind", json={"user_message_id": "msg-1"}).status_code == 404
+    response = client.post("/threads/nope/rewind", json={"user_message_id": "msg-1"})
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Thread 'nope' not found"
+    assert "nope" not in app.state.thread_locks
 
 
 def test_empty_message_rejected(client):
@@ -208,12 +212,16 @@ def test_save_warning_keeps_changes_in_memory_until_a_later_save(
         patch.setattr(persistence, "save_story", disk_failure)
         rewound = client.post(f"{thread}/rewind", json={"user_message_id": user_message_id})
         assert rewound.status_code == 200
-        assert "in memory only" in rewound.json()["save_warning"]
-        assert rewound.json()["messages"] == []
+        state = rewound.json()
+        warning = state.pop("save_warning")
+        assert "in memory only" in warning
+        assert state["messages"] == []
+        assert state == client.get(f"{thread}/state").json()
+        assert path.read_bytes() == previous
 
         edited = client.patch(f"{thread}/world", json={"world": {"name": "New Eldoria"}})
         assert edited.status_code == 200
-        assert edited.json()["save_warning"] == rewound.json()["save_warning"]
+        assert edited.json()["save_warning"] == warning
         assert edited.json()["story"]["world"]["name"] == "New Eldoria"
 
         turn = client.post(f"{thread}/turns", json={"message": "look around"})
@@ -245,7 +253,7 @@ def test_concurrent_turn_409(app, client):
     assert resp.status_code == 409
 
 
-def test_rewind_drops_later_messages_and_keeps_world(client, storyteller):
+def test_rewind_drops_later_messages_and_keeps_world(client, storyteller, monkeypatch):
     story = Story(
         title="Fog",
         summary="The fog lifts.",
@@ -278,10 +286,17 @@ def test_rewind_drops_later_messages_and_keeps_world(client, storyteller):
     assistant = client.post(f"/threads/{thread_id}/rewind", json={"user_message_id": "ai-2"})
     assert assistant.status_code == 404
 
+    reads = AsyncMock(wraps=storyteller.graph.aget_state)
+    monkeypatch.setattr(storyteller.graph, "aget_state", reads)
     resp = client.post(f"/threads/{thread_id}/rewind", json={"user_message_id": "msg-2"})
     assert resp.status_code == 200
+    assert reads.await_count <= 2
     assert resp.headers["content-type"].startswith("application/json")
     state = resp.json()
+    assert state == client.get(f"/threads/{thread_id}/state").json()
+    saved = persistence.load_story(storyteller.saves_dir / f"{story.story_id}.json")
+    assert saved["story"] == state["story"]
+    assert saved["turn"] == state["turn"]
     assert state["turn"] == 1
     assert state["messages"] == [
         {"role": "user", "content": "look", "id": "msg-1"},
