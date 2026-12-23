@@ -99,11 +99,11 @@ class CharacterAgent:
                 logger.error(f"CharacterAgent: no character resolved for {command!r}")
                 continue
 
-            target = next((c for c in current.characters if c.object_id == json_doc_id), None)
-            if json_doc_id and target is not None:
+            target = current.find_character(json_doc_id) if json_doc_id else None
+            if target is not None:
                 character = apply_locks(target.character, character, target.locked_fields)
-                current = current.update_character(json_doc_id, character, target.locked_fields)
-                object_id = json_doc_id
+                object_id = target.object_id
+                current = current.update_character(object_id, character, target.locked_fields)
                 action = "patched"
             else:
                 current = current.add_character(character)

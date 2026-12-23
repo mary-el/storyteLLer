@@ -13,6 +13,7 @@ from app import image_generation, images
 from app.graph import EditPending, ThreadNotFound
 from app.state.schemas import (
     Character,
+    CharacterNotFound,
     CharacterObject,
     MutationResult,
     Story,
@@ -56,25 +57,12 @@ def _commit_edit(
         result = asyncio.run(request)
     except ThreadNotFound:
         st.error("This story is no longer available.")
+    except CharacterNotFound:
+        st.error("This character is no longer in the story.")
     except (EditPending, WorldNotFound) as exc:
         st.error(str(exc))
     else:
         _finish_save(result.save_warning, success_message, image_revision=image_revision)
-
-
-def _save(
-    story: Story,
-    success_message: str,
-    *,
-    image_revision: str | None = None,
-    reset_prompt: bool = False,
-) -> None:
-    warning = asyncio.run(
-        st.session_state.storyteller.update_story(
-            story, st.session_state.user_id, st.session_state.thread_id
-        )
-    )
-    _finish_save(warning, success_message, image_revision=image_revision, reset_prompt=reset_prompt)
 
 
 def _model_fields(
@@ -251,9 +239,9 @@ def _edit_fields(
 
 
 def _apply_edit(story: Story, edit: dict, character: CharacterObject | None = None) -> None:
+    storyteller = st.session_state.storyteller
     revision = edit["image_revision"]
     if edit["action"] == "generate":
-        storyteller = st.session_state.storyteller
         if character is None:
             request = storyteller.generate_world_image(story, prompt=edit["prompt"])
             message = "World image generated"
@@ -269,25 +257,26 @@ def _apply_edit(story: Story, edit: dict, character: CharacterObject | None = No
     if revision is not None and not _prepare_image(story.story_id, edit):
         return
     if character is None:
-        request = st.session_state.storyteller.update_world(
+        request = storyteller.update_world(
             World(**values),
             st.session_state.user_id,
             st.session_state.thread_id,
             locked_fields=edit["locked"],
             replace_image=revision is not None,
         )
-        _commit_edit(request, "World saved", revision)
-        return
+        message = "World saved"
     else:
         replacement = Character(**values)
-        updated = story.update_character(character.object_id, replacement, edit["locked"])
-        if revision is not None:
-            target = next(
-                entry for entry in updated.characters if entry.object_id == character.object_id
-            )
-            target.character.image = replacement.image
+        request = storyteller.update_character(
+            character.object_id,
+            replacement,
+            st.session_state.user_id,
+            st.session_state.thread_id,
+            locked_fields=edit["locked"],
+            replace_image=revision is not None,
+        )
         message = f"{replacement.name} saved"
-    _save(updated, message, image_revision=revision)
+    _commit_edit(request, message, revision)
 
 
 def _prepare_image(story_id: str, edit: dict) -> bool:
@@ -334,7 +323,12 @@ def _generate_and_attach(
     else:
         if warn_unsaved:
             st.session_state[_EDITOR_NOTICE] = _GENERATION_NOTICE
-        _save(updated, success_message, image_revision=revision_key, reset_prompt=True)
+        warning = asyncio.run(
+            st.session_state.storyteller.update_story(
+                updated, st.session_state.user_id, st.session_state.thread_id
+            )
+        )
+        _finish_save(warning, success_message, image_revision=revision_key, reset_prompt=True)
         return
     if warn_unsaved:
         st.warning(_GENERATION_NOTICE)
@@ -404,11 +398,9 @@ def render() -> None:
         st.warning(warning)
     if notice := st.session_state.pop(_EDITOR_NOTICE, None):
         st.warning(notice)
-    view = asyncio.run(
-        st.session_state.storyteller.get_session_view(
-            st.session_state.user_id, st.session_state.thread_id
-        )
-    )
+    storyteller = st.session_state.storyteller
+    user_id, thread_id = st.session_state.user_id, st.session_state.thread_id
+    view = asyncio.run(storyteller.get_session_view(user_id, thread_id))
     story = view.story if view else None
     if view is None or story is None or story.world is None:
         st.caption("No world yet. Create one in Chat first.")
@@ -463,11 +455,11 @@ def render() -> None:
     elif character_edit is not None:
         _apply_edit(story, *character_edit)
     elif add_character:
-        _save(story.add_character(), "Character added")
+        _commit_edit(storyteller.add_character(user_id, thread_id), "Character added")
     elif character_to_delete is not None:
         st.session_state.pop(_PENDING_DELETE, None)
-        _save(
-            story.remove_character(character_to_delete.object_id),
+        _commit_edit(
+            storyteller.remove_character(character_to_delete.object_id, user_id, thread_id),
             f"{character_to_delete.character.name} deleted",
         )
     if st.session_state.get(_PENDING_LEAVE):

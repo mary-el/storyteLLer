@@ -76,6 +76,12 @@ class WorldNotFound(ValueError):
     """The story does not yet have a world to edit."""
 
 
+class CharacterNotFound(KeyError):
+    def __init__(self, object_id: str) -> None:
+        self.object_id = object_id
+        super().__init__(object_id)
+
+
 class CharacterObject(BaseObject):
     character: Character = Field(default_factory=Character)
     locked_fields: list[str] = Field(default_factory=list)
@@ -135,6 +141,9 @@ class Story(BaseModel):
             }
         )
 
+    def find_character(self, object_id: str) -> CharacterObject | None:
+        return next((entry for entry in self.characters if entry.object_id == object_id), None)
+
     def add_character(
         self,
         character: Optional[Character] = None,
@@ -152,14 +161,18 @@ class Story(BaseModel):
         object_id: str,
         character: Character,
         locked_fields: Optional[list[str]] = None,
+        *,
+        replace_image: bool = False,
     ) -> "Story":
-        """Replace a character's text and locks, preserving its image and position."""
-        current = next((entry for entry in self.characters if entry.object_id == object_id), None)
+        """Return a copy preserving the character's position and any unedited image."""
+        current = self.find_character(object_id)
         if current is None:
-            raise KeyError(object_id)
+            raise CharacterNotFound(object_id)
+        if not replace_image:
+            character = character.model_copy(update={"image": current.character.image})
         replacement = CharacterObject(
             object_id=object_id,
-            character=character.model_copy(update={"image": current.character.image}),
+            character=character,
             locked_fields=list(locked_fields or []),
         )
         return self.model_copy(
@@ -173,8 +186,8 @@ class Story(BaseModel):
 
     def remove_character(self, object_id: str) -> "Story":
         """Return a copy without the character with this id. Order of the rest is kept."""
-        if not any(character.object_id == object_id for character in self.characters):
-            raise KeyError(object_id)
+        if self.find_character(object_id) is None:
+            raise CharacterNotFound(object_id)
         return self.model_copy(
             update={
                 "characters": [

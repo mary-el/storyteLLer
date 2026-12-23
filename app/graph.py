@@ -27,6 +27,7 @@ from app.config import AppConfig, load_app_config
 from app.history import rewound_story, user_messages
 from app.state.schemas import (
     Character,
+    CharacterNotFound,
     ChatMessage,
     MutationResult,
     SessionView,
@@ -34,6 +35,7 @@ from app.state.schemas import (
     World,
     WorldNotFound,
     coerce_story,
+    validate_lock_fields,
 )
 from app.story_workflow import FINALIZE_TURN, build_story_graph
 from app.story_workflow import finalize_turn_node as _finalize_turn_node
@@ -367,6 +369,45 @@ class Storyteller:
             lambda story: story.update_world(world, locked_fields, replace_image=replace_image),
         )
 
+    async def add_character(
+        self,
+        user_id: str,
+        thread_id: str | None = None,
+        *,
+        character: Character | None = None,
+        locked_fields: list[str] | None = None,
+    ) -> MutationResult:
+        locks = validate_lock_fields(locked_fields or [], Character)
+        return await self._edit_story(
+            user_id, thread_id, lambda story: story.add_character(character, locks)
+        )
+
+    async def update_character(
+        self,
+        object_id: str,
+        character: Character,
+        user_id: str,
+        thread_id: str | None = None,
+        *,
+        locked_fields: list[str] | None = None,
+        replace_image: bool = False,
+    ) -> MutationResult:
+        locks = validate_lock_fields(locked_fields or [], Character)
+        return await self._edit_story(
+            user_id,
+            thread_id,
+            lambda story: story.update_character(
+                object_id, character, locks, replace_image=replace_image
+            ),
+        )
+
+    async def remove_character(
+        self, object_id: str, user_id: str, thread_id: str | None = None
+    ) -> MutationResult:
+        return await self._edit_story(
+            user_id, thread_id, lambda story: story.remove_character(object_id)
+        )
+
     def _image_settings(self):
         """Return the image generation settings, or raise when generation is unavailable."""
         settings = self.config.image_generation
@@ -433,9 +474,9 @@ class Storyteller:
 
         Raises KeyError for an unknown `object_id`. Other characters are unchanged.
         """
-        entry = next((c for c in story.characters if c.object_id == object_id), None)
+        entry = story.find_character(object_id)
         if entry is None:
-            raise KeyError(object_id)
+            raise CharacterNotFound(object_id)
         filename = await self._generate_image_file(story.story_id, entry.character, prompt)
         character = entry.character.model_copy(update={"image": filename})
         updated = entry.model_copy(update={"character": character})

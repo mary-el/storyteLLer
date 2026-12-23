@@ -1,9 +1,10 @@
 import asyncio
 import json
+from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -43,6 +44,15 @@ def app(storyteller):
 @pytest.fixture
 def client(app):
     return TestClient(app)
+
+
+@contextmanager
+def _limit_checkpoint_reads(storyteller: Storyteller):
+    """Allow one read for the current state and one for the committed result."""
+    graph = storyteller.graph
+    with patch.object(graph, "aget_state", wraps=graph.aget_state) as reads:
+        yield
+    assert reads.await_count <= 2
 
 
 @pytest.fixture
@@ -254,7 +264,7 @@ def test_concurrent_turn_409(app, client):
     assert resp.status_code == 409
 
 
-def test_rewind_drops_later_messages_and_keeps_world(client, storyteller, monkeypatch):
+def test_rewind_drops_later_messages_and_keeps_world(client, storyteller):
     story = Story(
         title="Fog",
         summary="The fog lifts.",
@@ -287,11 +297,9 @@ def test_rewind_drops_later_messages_and_keeps_world(client, storyteller, monkey
     assistant = client.post(f"/threads/{thread_id}/rewind", json={"user_message_id": "ai-2"})
     assert assistant.status_code == 404
 
-    reads = AsyncMock(wraps=storyteller.graph.aget_state)
-    monkeypatch.setattr(storyteller.graph, "aget_state", reads)
-    resp = client.post(f"/threads/{thread_id}/rewind", json={"user_message_id": "msg-2"})
+    with _limit_checkpoint_reads(storyteller):
+        resp = client.post(f"/threads/{thread_id}/rewind", json={"user_message_id": "msg-2"})
     assert resp.status_code == 200
-    assert reads.await_count <= 2
     assert resp.headers["content-type"].startswith("application/json")
     state = resp.json()
     assert state == client.get(f"/threads/{thread_id}/state").json()
@@ -551,19 +559,17 @@ def test_put_image_retries_after_autosave_failure(client, storyteller, saved_cas
     assert saved["story"]["world"]["image"] == result["story"]["world"]["image"]
 
 
-def test_patch_world_replaces_world_and_saves(client, storyteller, saved_cast, monkeypatch):
+def test_patch_world_replaces_world_and_saves(client, storyteller, saved_cast):
     thread_id = _resume(client, saved_cast.story_id)
-    reads = AsyncMock(wraps=storyteller.graph.aget_state)
-    monkeypatch.setattr(storyteller.graph, "aget_state", reads)
-    resp = client.patch(
-        f"/threads/{thread_id}/world",
-        json={
-            "world": {"name": "New Eldoria", "image": "untrusted.png"},
-            "world_locked_fields": ["name"],
-        },
-    )
+    with _limit_checkpoint_reads(storyteller):
+        resp = client.patch(
+            f"/threads/{thread_id}/world",
+            json={
+                "world": {"name": "New Eldoria", "image": "untrusted.png"},
+                "world_locked_fields": ["name"],
+            },
+        )
     assert resp.status_code == 200
-    assert reads.await_count <= 2
     assert resp.json() == client.get(f"/threads/{thread_id}/state").json()
     story = resp.json()["story"]
     assert story["world"]["name"] == "New Eldoria"
@@ -579,13 +585,18 @@ def test_patch_world_replaces_world_and_saves(client, storyteller, saved_cast, m
     assert saved["story"]["world_locked_fields"] == ["name"]
 
 
-def test_patch_character_replaces_one_character(client, saved_cast):
+def test_patch_character_replaces_one_character(client, storyteller, saved_cast):
     thread_id = _resume(client, saved_cast.story_id)
-    resp = client.patch(
-        f"/threads/{thread_id}/characters/hero",
-        json={"character": {"name": "Ulysses", "image": "other.png"}, "locked_fields": ["name"]},
-    )
+    with _limit_checkpoint_reads(storyteller):
+        resp = client.patch(
+            f"/threads/{thread_id}/characters/hero",
+            json={
+                "character": {"name": "Ulysses", "image": "other.png"},
+                "locked_fields": ["name"],
+            },
+        )
     assert resp.status_code == 200
+    assert resp.json() == client.get(f"/threads/{thread_id}/state").json()
     story = resp.json()["story"]
     hero, witch = story["characters"]
     assert hero["object_id"] == "hero"
@@ -661,24 +672,6 @@ def test_world_edit_409_during_wizard(client, paused_thread):
     assert client.get(f"{thread}/state").json() == before
 
 
-def test_patch_409_when_awaiting_feedback(app, client, saved_cast, monkeypatch):
-    thread_id = _resume(client, saved_cast.story_id)
-    original = app.state.storyteller.get_state
-
-    async def paused(user_id, thread_id=None):
-        state = await original(user_id, thread_id)
-        if state is not None:
-            state = {**state, "awaiting_feedback": True}
-        return state
-
-    monkeypatch.setattr(app.state.storyteller, "get_state", paused)
-    resp = client.patch(
-        f"/threads/{thread_id}/characters/hero",
-        json={"character": {"name": "Ulysses"}},
-    )
-    assert resp.status_code == 409
-
-
 def test_patch_empty_body_422(client, saved_cast):
     thread_id = _resume(client, saved_cast.story_id)
     assert client.patch(f"/threads/{thread_id}/world", json={}).status_code == 422
@@ -713,11 +706,16 @@ def test_patch_releases_lock(app, client, saved_cast):
 
 def test_post_character_appends_and_saves(client, storyteller, saved_cast):
     thread_id = _resume(client, saved_cast.story_id)
-    resp = client.post(
-        f"/threads/{thread_id}/characters",
-        json={"character": {"name": "Penelope", "image": "other.png"}, "locked_fields": ["name"]},
-    )
+    with _limit_checkpoint_reads(storyteller):
+        resp = client.post(
+            f"/threads/{thread_id}/characters",
+            json={
+                "character": {"name": "Penelope", "image": "other.png"},
+                "locked_fields": ["name"],
+            },
+        )
     assert resp.status_code == 201
+    assert resp.json() == client.get(f"/threads/{thread_id}/state").json()
     story = resp.json()["story"]
     hero, witch, added = story["characters"]
     assert hero["character"]["name"] == "Odysseus"
@@ -752,8 +750,10 @@ def test_post_character_empty_body_uses_defaults(client, saved_cast):
 
 def test_delete_character_removes_one_and_saves(client, storyteller, saved_cast):
     thread_id = _resume(client, saved_cast.story_id)
-    resp = client.delete(f"/threads/{thread_id}/characters/hero")
+    with _limit_checkpoint_reads(storyteller):
+        resp = client.delete(f"/threads/{thread_id}/characters/hero")
     assert resp.status_code == 200
+    assert resp.json() == client.get(f"/threads/{thread_id}/state").json()
     story = resp.json()["story"]
     assert [c["object_id"] for c in story["characters"]] == ["witch"]
     assert story["world"]["name"] == "Eldoria"
@@ -805,19 +805,13 @@ def test_character_write_409_when_turn_in_progress(app, client, saved_cast):
     assert names == ["Odysseus", "Circe"]
 
 
-def test_character_write_409_when_awaiting_feedback(app, client, saved_cast, monkeypatch):
-    thread_id = _resume(client, saved_cast.story_id)
-    original = app.state.storyteller.get_state
-
-    async def paused(user_id, thread_id=None):
-        state = await original(user_id, thread_id)
-        if state is not None:
-            state = {**state, "awaiting_feedback": True}
-        return state
-
-    monkeypatch.setattr(app.state.storyteller, "get_state", paused)
-    assert client.post(f"/threads/{thread_id}/characters", json={}).status_code == 409
-    assert client.delete(f"/threads/{thread_id}/characters/hero").status_code == 409
+def test_character_write_409_when_awaiting_feedback(client, paused_thread):
+    thread = f"/threads/{paused_thread}"
+    before = client.get(f"{thread}/state").json()
+    assert client.post(f"{thread}/characters", json={}).status_code == 409
+    assert client.patch(f"{thread}/characters/hero", json={"character": {}}).status_code == 409
+    assert client.delete(f"{thread}/characters/hero").status_code == 409
+    assert client.get(f"{thread}/state").json() == before
 
 
 def test_post_character_unknown_lock_field_422(client, saved_cast):

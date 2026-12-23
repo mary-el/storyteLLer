@@ -130,6 +130,39 @@ class TestUpdateStory:
         assert saved["turn"] == 1
 
 
+def test_character_edits_return_the_committed_cast_and_protect_other_records(storyteller):
+    async def run():
+        await storyteller.load(_save_data("Alpha"), "1", "t1")
+        added = await storyteller.add_character("1", "t1", character=Character(name="Mira"))
+        [mira] = added.view.story.characters
+        assert added.save_warning is None
+        await storyteller.add_character("1", "t1")
+        edited = await storyteller.update_character(
+            mira.object_id,
+            Character(name="Ada", image="ada.png"),
+            "1",
+            "t1",
+            locked_fields=["name"],
+            replace_image=True,
+        )
+        hero, other = edited.view.story.characters
+        assert hero.object_id == mira.object_id
+        assert hero.character == Character(name="Ada", image="ada.png")
+        assert hero.locked_fields == ["name"]
+        with pytest.raises(ValueError, match="Unknown lock fields"):
+            await storyteller.update_character(
+                mira.object_id, Character(), "1", "t1", locked_fields=["image"]
+            )
+        with pytest.raises(ValueError, match="Unknown lock fields"):
+            await storyteller.add_character("1", "t1", locked_fields=["missing"])
+        assert await storyteller.get_session_view("1", "t1") == edited.view
+        removed = await storyteller.remove_character(mira.object_id, "1", "t1")
+        assert removed.view.story.characters == [other]
+        assert removed.view.messages == added.view.messages
+
+    asyncio.run(run())
+
+
 class TestReplyText:
     def test_interrupt_tuple_uses_draft(self):
         interrupts = (Interrupt(value={"draft": "A misty world.", "hint": "edit?"}),)

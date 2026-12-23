@@ -25,6 +25,7 @@ from app.graph import EditPending, Storyteller, ThreadNotFound
 from app.startup import startup
 from app.state.schemas import (
     Character,
+    CharacterNotFound,
     ChatMessage,
     MutationResult,
     Story,
@@ -134,16 +135,10 @@ class CharacterUpdate(BaseModel):
         return validate_lock_fields(names, Character)
 
 
-class CharacterCreate(BaseModel):
+class CharacterCreate(CharacterUpdate):
     """A new character appended to the cast. The server assigns object_id."""
 
     character: Character = Field(default_factory=Character)
-    locked_fields: list[str] = []
-
-    @field_validator("locked_fields")
-    @classmethod
-    def locks_are_character_fields(cls, names: list[str]) -> list[str]:
-        return validate_lock_fields(names, Character)
 
 
 def get_storyteller(request: Request) -> Storyteller:
@@ -205,10 +200,10 @@ def _image_target(story: Story, object_id: str | None) -> World | Character:
     if object_id is None:
         assert story.world is not None
         return story.world
-    for entry in story.characters:
-        if entry.object_id == object_id:
-            return entry.character
-    raise HTTPException(status_code=404, detail=f"Character '{object_id}' not found")
+    entry = story.find_character(object_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"Character '{object_id}' not found")
+    return entry.character
 
 
 def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
@@ -256,6 +251,10 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
                 ) from None
             except WorldNotFound as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from None
+            except CharacterNotFound as exc:
+                raise HTTPException(
+                    status_code=404, detail=f"Character '{exc.object_id}' not found"
+                ) from None
             except EditPending as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
 
@@ -470,15 +469,11 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         st: StorytellerDep,
         x_user_id: UserIdHeader = "1",
     ) -> dict:
-        async with editable_story(st, x_user_id, thread_id) as story:
-            try:
-                updated = story.update_character(object_id, body.character, body.locked_fields)
-            except KeyError:
-                raise HTTPException(
-                    status_code=404, detail=f"Character '{object_id}' not found"
-                ) from None
-            warning = await st.update_story(updated, x_user_id, thread_id)
-            return await require_state(st, x_user_id, thread_id, save_warning=warning)
+        async with thread_write(thread_id):
+            result = await st.update_character(
+                object_id, body.character, x_user_id, thread_id, locked_fields=body.locked_fields
+            )
+        return _mutation_response(result)
 
     @app.post(
         "/threads/{thread_id}/characters",
@@ -492,10 +487,11 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         st: StorytellerDep,
         x_user_id: UserIdHeader = "1",
     ) -> dict:
-        async with editable_story(st, x_user_id, thread_id) as story:
-            updated = story.add_character(body.character, body.locked_fields)
-            warning = await st.update_story(updated, x_user_id, thread_id)
-            return await require_state(st, x_user_id, thread_id, save_warning=warning)
+        async with thread_write(thread_id):
+            result = await st.add_character(
+                x_user_id, thread_id, character=body.character, locked_fields=body.locked_fields
+            )
+        return _mutation_response(result)
 
     @app.delete(
         "/threads/{thread_id}/characters/{object_id}",
@@ -508,15 +504,9 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         st: StorytellerDep,
         x_user_id: UserIdHeader = "1",
     ) -> dict:
-        async with editable_story(st, x_user_id, thread_id) as story:
-            try:
-                updated = story.remove_character(object_id)
-            except KeyError:
-                raise HTTPException(
-                    status_code=404, detail=f"Character '{object_id}' not found"
-                ) from None
-            warning = await st.update_story(updated, x_user_id, thread_id)
-            return await require_state(st, x_user_id, thread_id, save_warning=warning)
+        async with thread_write(thread_id):
+            result = await st.remove_character(object_id, x_user_id, thread_id)
+        return _mutation_response(result)
 
     @app.put(
         "/threads/{thread_id}/world/image",
