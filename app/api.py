@@ -179,9 +179,10 @@ async def _read_image_upload(request: Request) -> bytes:
         if not isinstance(file, UploadFile):
             raise HTTPException(status_code=422, detail=invalid_form)
         data = await file.read(images.MAX_IMAGE_BYTES + 1)
-        if len(data) > images.MAX_IMAGE_BYTES:
-            raise HTTPException(status_code=413, detail="Image upload exceeds 10 MiB.")
+        images.check_size(data)
         return data
+    except images.ImageTooLarge:
+        raise HTTPException(status_code=413, detail="Image upload exceeds 10 MiB.") from None
     finally:
         await form.close()
 
@@ -189,21 +190,19 @@ async def _read_image_upload(request: Request) -> bytes:
 ImageUpload = Annotated[bytes, Depends(_read_image_upload)]
 
 
-def _story_with_world(state: dict) -> Story:
+def _image_target(state: dict, object_id: str | None) -> tuple[Story, World | Character]:
+    """Resolve the record a read route refers to."""
     story = coerce_story(state["story"])
-    if story is None or story.world is None:
+    if story is None:
         raise HTTPException(status_code=404, detail="No world yet. Create one in Chat first.")
-    return story
-
-
-def _image_target(story: Story, object_id: str | None) -> World | Character:
-    if object_id is None:
-        assert story.world is not None
-        return story.world
-    entry = story.find_character(object_id)
-    if entry is None:
-        raise HTTPException(status_code=404, detail=f"Character '{object_id}' not found")
-    return entry.character
+    try:
+        return story, story.image_target(object_id)
+    except WorldNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except CharacterNotFound as exc:
+        raise HTTPException(
+            status_code=404, detail=f"Character '{exc.object_id}' not found"
+        ) from None
 
 
 def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
@@ -228,13 +227,11 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
     def thread_lock(thread_id: str) -> asyncio.Lock:
         return app.state.thread_locks.setdefault(thread_id, asyncio.Lock())
 
-    async def require_state(
-        st: Storyteller, user_id: str, thread_id: str, *, save_warning: str | None = None
-    ) -> dict:
+    async def require_state(st: Storyteller, user_id: str, thread_id: str) -> dict:
         state = await st.get_state(user_id, thread_id)
         if state is None:
             raise HTTPException(status_code=404, detail=f"Thread '{thread_id}' not found")
-        return {**state, "save_warning": save_warning} if save_warning else state
+        return state
 
     @asynccontextmanager
     async def thread_write(thread_id: str) -> AsyncIterator[None]:
@@ -258,19 +255,6 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
             except EditPending as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
 
-    @asynccontextmanager
-    async def editable_story(st: Storyteller, user_id: str, thread_id: str):
-        """Yield a detached story from the serialized state while holding the turn lock."""
-        await require_state(st, user_id, thread_id)
-        async with thread_write(thread_id):
-            state = await require_state(st, user_id, thread_id)
-            if state["awaiting_feedback"]:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Finish the current step in Chat before editing.",
-                )
-            yield _story_with_world(state)
-
     async def attach_image(
         st: Storyteller,
         user_id: str,
@@ -278,32 +262,23 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         data: bytes,
         object_id: str | None = None,
     ) -> dict:
-        async with editable_story(st, user_id, thread_id) as story:
-            target = _image_target(story, object_id)
-            if st.saves_dir is None:
-                raise HTTPException(
-                    status_code=409, detail="Image uploads require a save directory."
-                )
+        async with thread_write(thread_id):
             try:
-                filename = await asyncio.to_thread(
-                    images.save_image, st.saves_dir, story.story_id, data
-                )
+                result = await st.attach_image(data, user_id, thread_id, object_id=object_id)
+            except images.ImageStorageUnavailable as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
             except images.InvalidImage as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from None
             except OSError as exc:
                 logger.error(f"Could not save story image: {exc}")
                 raise HTTPException(status_code=500, detail="Could not save image.") from None
-
-            target.image = filename
-            warning = await st.update_story(story, user_id, thread_id)
-            return await require_state(st, user_id, thread_id, save_warning=warning)
+        return _mutation_response(result)
 
     async def image_prompt(
         st: Storyteller, user_id: str, thread_id: str, object_id: str | None = None
     ) -> dict:
         """Return the default prompt that generation would use for the saved description."""
-        story = _story_with_world(await require_state(st, user_id, thread_id))
-        target = _image_target(story, object_id)
+        _, target = _image_target(await require_state(st, user_id, thread_id), object_id)
         try:
             return {"prompt": st.compose_image_prompt(target)}
         except image_generation.ImageGenerationUnavailable as exc:
@@ -319,13 +294,11 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         prompt: str | None = None,
     ) -> dict:
         """Generate and attach a world or character image while holding the edit lock."""
-        async with editable_story(st, user_id, thread_id) as story:
-            _image_target(story, object_id)  # 404 before any generation
+        async with thread_write(thread_id):
             try:
-                if object_id is None:
-                    updated = await st.generate_world_image(story, prompt=prompt)
-                else:
-                    updated = await st.generate_character_image(story, object_id, prompt=prompt)
+                result = await st.generate_image(
+                    user_id, thread_id, object_id=object_id, prompt=prompt
+                )
             except image_generation.ImageGenerationUnavailable as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
             except image_generation.MissingImageDescription as exc:
@@ -340,14 +313,13 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
             except OSError as exc:
                 logger.error(f"Could not save generated image: {exc}")
                 raise HTTPException(status_code=500, detail="Could not save image.") from None
-            warning = await st.update_story(updated, user_id, thread_id)
-            return await require_state(st, user_id, thread_id, save_warning=warning)
+        return _mutation_response(result)
 
     async def read_image(
         st: Storyteller, user_id: str, thread_id: str, object_id: str | None = None
     ) -> FileResponse:
-        story = _story_with_world(await require_state(st, user_id, thread_id))
-        filename = _image_target(story, object_id).image
+        story, target = _image_target(await require_state(st, user_id, thread_id), object_id)
+        filename = target.image
         if filename is not None and st.saves_dir is not None:
             asset = await asyncio.to_thread(
                 images.find_image, st.saves_dir, story.story_id, filename
@@ -362,10 +334,9 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
     async def clear_image(
         st: Storyteller, user_id: str, thread_id: str, object_id: str | None = None
     ) -> dict:
-        async with editable_story(st, user_id, thread_id) as story:
-            _image_target(story, object_id).image = None
-            warning = await st.update_story(story, user_id, thread_id)
-            return await require_state(st, user_id, thread_id, save_warning=warning)
+        async with thread_write(thread_id):
+            result = await st.clear_image(user_id, thread_id, object_id=object_id)
+        return _mutation_response(result)
 
     @app.get("/", include_in_schema=False)
     async def root() -> RedirectResponse:

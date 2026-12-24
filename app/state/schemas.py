@@ -144,6 +144,35 @@ class Story(BaseModel):
     def find_character(self, object_id: str) -> CharacterObject | None:
         return next((entry for entry in self.characters if entry.object_id == object_id), None)
 
+    def image_target(self, object_id: str | None = None) -> World | Character:
+        """Return the world, or the character with `object_id`, that an image belongs to."""
+        if self.world is None:
+            raise WorldNotFound("No world yet. Create one in Chat first.")
+        if object_id is None:
+            return self.world
+        entry = self.find_character(object_id)
+        if entry is None:
+            raise CharacterNotFound(object_id)
+        return entry.character
+
+    def with_image(self, filename: str | None, object_id: str | None = None) -> "Story":
+        """Return a copy with one record's attachment replaced, or cleared with None."""
+        record = self.image_target(object_id).model_copy(update={"image": filename})
+        if object_id is None:
+            return self.model_copy(update={"world": record})
+        return self.model_copy(
+            update={
+                "characters": [
+                    (
+                        entry.model_copy(update={"character": record})
+                        if entry.object_id == object_id
+                        else entry
+                    )
+                    for entry in self.characters
+                ]
+            }
+        )
+
     def add_character(
         self,
         character: Optional[Character] = None,

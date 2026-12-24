@@ -27,7 +27,6 @@ from app.config import AppConfig, load_app_config
 from app.history import rewound_story, user_messages
 from app.state.schemas import (
     Character,
-    CharacterNotFound,
     ChatMessage,
     MutationResult,
     SessionView,
@@ -339,9 +338,9 @@ class Storyteller:
         committed, warning = await self._update_and_save(config, update)
         return MutationResult(view=self._session_view(committed), save_warning=warning)
 
-    async def _edit_story(
-        self, user_id: str, thread_id: str | None, edit: Callable[[Story], Story]
-    ) -> MutationResult:
+    async def _editable_story(
+        self, user_id: str, thread_id: str | None
+    ) -> tuple[RunnableConfig, Story]:
         config = _thread_config(user_id, thread_id)
         snap = await self.graph.aget_state(config)
         if not snap.values:
@@ -351,6 +350,12 @@ class Storyteller:
         story = coerce_story(snap.values.get("story"))
         if story is None or story.world is None:
             raise WorldNotFound("No world yet. Create one in Chat first.")
+        return config, story
+
+    async def _edit_story(
+        self, user_id: str, thread_id: str | None, edit: Callable[[Story], Story]
+    ) -> MutationResult:
+        config, story = await self._editable_story(user_id, thread_id)
         return await self._commit_mutation(config, {"story": edit(story)})
 
     async def update_world(
@@ -408,16 +413,29 @@ class Storyteller:
             user_id, thread_id, lambda story: story.remove_character(object_id)
         )
 
-    def _image_settings(self):
-        """Return the image generation settings, or raise when generation is unavailable."""
-        settings = self.config.image_generation
-        if settings is None:
-            raise image_generation.ImageGenerationUnavailable("Image generation is not enabled.")
+    async def attach_image(
+        self,
+        data: bytes,
+        user_id: str,
+        thread_id: str | None = None,
+        *,
+        object_id: str | None = None,
+    ) -> MutationResult:
+        """Store an upload and attach it to the world, or to the character `object_id`."""
+        config, story = await self._editable_story(user_id, thread_id)
+        story.image_target(object_id)  # fail before writing a file
         if self.saves_dir is None:
-            raise image_generation.ImageGenerationUnavailable(
-                "Image generation requires a save directory."
-            )
-        return settings
+            raise images.ImageStorageUnavailable("Image uploads require a save directory.")
+        filename = await asyncio.to_thread(images.save_image, self.saves_dir, story.story_id, data)
+        return await self._commit_mutation(config, {"story": story.with_image(filename, object_id)})
+
+    async def clear_image(
+        self, user_id: str, thread_id: str | None = None, *, object_id: str | None = None
+    ) -> MutationResult:
+        """Remove an attachment reference. The file stays on disk."""
+        return await self._edit_story(
+            user_id, thread_id, lambda story: story.with_image(None, object_id)
+        )
 
     def compose_image_prompt(self, subject: World | Character) -> str:
         """Return the default prompt used to generate an image of `subject`.
@@ -425,64 +443,31 @@ class Storyteller:
         Raises ImageGenerationUnavailable when generation is unavailable and
         MissingImageDescription when the subject has no description to draw from.
         """
-        settings = self._image_settings()
-        description = subject.image_description()
-        if description is None:
-            raise image_generation.MissingImageDescription(
-                "Add a description before generating an image."
-            )
-        if isinstance(subject, World):
-            return settings.world_prompt.format(world=description)
-        return settings.character_prompt.format(character=description)
+        settings = image_generation.require_settings(self.config.image_generation, self.saves_dir)
+        return image_generation.compose_prompt(settings, subject)
 
-    async def _generate_image_file(
-        self, story_id: str, subject: World | Character, prompt: str | None = None
-    ) -> str:
-        """Generate one image for `subject` and store it, returning the attachment filename.
+    async def generate_image(
+        self,
+        user_id: str,
+        thread_id: str | None = None,
+        *,
+        object_id: str | None = None,
+        prompt: str | None = None,
+    ) -> MutationResult:
+        """Generate and attach an image for the world, or for the character `object_id`.
 
-        `prompt` replaces the composed prompt for this generation only and is used as
-        given. Checks prerequisites before any provider call. Raises ImageGenerationError
-        subclasses for unavailable configuration, a missing description or prompt, or
-        provider and output failures. OSError propagates when the file cannot be written.
+        `prompt` replaces the composed prompt for this generation only. See
+        `image_generation.generate_attachment` for the failures it can raise.
         """
-        settings = self._image_settings()
-        if prompt is None:
-            prompt = self.compose_image_prompt(subject)
-        elif not prompt.strip():
-            raise image_generation.MissingImageDescription("Enter a prompt before generating.")
-        data = await image_generation.generate_image(model=settings.model, prompt=prompt)
-        try:
-            return await asyncio.to_thread(images.save_image, self.saves_dir, story_id, data)
-        except images.InvalidImage as exc:
-            raise image_generation.InvalidImageResult(str(exc)) from exc
-
-    async def generate_world_image(self, story: Story, *, prompt: str | None = None) -> Story:
-        """Return a copy of `story` whose world has a newly generated image attached.
-
-        The caller applies it with `update_story` and handles any save warning.
-        """
-        if story.world is None:
-            raise ValueError("Story has no world.")
-        filename = await self._generate_image_file(story.story_id, story.world, prompt)
-        world = story.world.model_copy(update={"image": filename})
-        return story.model_copy(update={"world": world})
-
-    async def generate_character_image(
-        self, story: Story, object_id: str, *, prompt: str | None = None
-    ) -> Story:
-        """Return a copy of `story` with a generated image on one character.
-
-        Raises KeyError for an unknown `object_id`. Other characters are unchanged.
-        """
-        entry = story.find_character(object_id)
-        if entry is None:
-            raise CharacterNotFound(object_id)
-        filename = await self._generate_image_file(story.story_id, entry.character, prompt)
-        character = entry.character.model_copy(update={"image": filename})
-        updated = entry.model_copy(update={"character": character})
-        return story.model_copy(
-            update={"characters": [updated if c is entry else c for c in story.characters]}
+        config, story = await self._editable_story(user_id, thread_id)
+        filename = await image_generation.generate_attachment(
+            self.config.image_generation,
+            self.saves_dir,
+            story.story_id,
+            story.image_target(object_id),
+            prompt=prompt,
         )
+        return await self._commit_mutation(config, {"story": story.with_image(filename, object_id)})
 
     async def rewind_to_user_message(
         self, user_id: str, thread_id: str | None, user_message_id: str

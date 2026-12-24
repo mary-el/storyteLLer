@@ -1121,6 +1121,22 @@ def test_generate_image_uses_prompt_override_once(client, appearance_cast, provi
     assert client.post(world_url, json={}).status_code == 200
 
 
+def test_image_writes_reuse_the_committed_state(client, storyteller, saved_cast, provider):
+    thread_id = _resume(client, saved_cast.story_id)
+    url = f"/threads/{thread_id}/world/image"
+    writes = [
+        lambda: client.put(url, files={"file": ("w.png", _image_bytes(), "image/png")}),
+        lambda: client.post(f"{url}/generate"),
+        lambda: client.delete(url),
+    ]
+
+    for write in writes:
+        with _limit_checkpoint_reads(storyteller):
+            response = write()
+        assert response.status_code == 200
+        assert response.json() == client.get(f"/threads/{thread_id}/state").json()
+
+
 @pytest.mark.parametrize("prompt", ["", "   "])
 def test_generate_image_blank_prompt_override_skips_provider(client, saved_cast, provider, prompt):
     thread_id = _resume(client, saved_cast.story_id)

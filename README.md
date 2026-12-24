@@ -96,7 +96,7 @@ Open the editor with **Edit world & characters** in Chat. **Back to Chat** asks 
 uv run uvicorn app.api:app --reload
 ```
 
-A FastAPI wrapper around `Storyteller.init` / `tell` / `load` / `update_story`. Interactive docs are at `http://localhost:8000/docs`. An optional `X-User-Id` header selects the user (default `1`). CORS origins come from `STORYTELLER_CORS_ORIGINS` (comma-separated, default `http://localhost:5173`).
+A FastAPI wrapper around `Storyteller`. Interactive docs are at `http://localhost:8000/docs`. An optional `X-User-Id` header selects the user (default `1`). CORS origins come from `STORYTELLER_CORS_ORIGINS` (comma-separated, default `http://localhost:5173`).
 
 | Method | Path | Purpose |
 | --- | --- | --- |

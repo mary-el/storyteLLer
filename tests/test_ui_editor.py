@@ -684,6 +684,26 @@ def test_generate_warns_when_draft_differs_and_keeps_it(storyteller, tmp_path, m
     assert _button(at, "Keep editing")
 
 
+def test_generate_for_a_removed_character_reports_it(storyteller, tmp_path, monkeypatch):
+    storyteller.saves_dir = tmp_path
+    calls = _enable_generation(storyteller, monkeypatch)
+    _load(storyteller, _generate_story())
+    at = _app(storyteller).run()
+    stale = asyncio.run(storyteller.get_session_view("1", "t1"))
+    asyncio.run(storyteller.remove_character("hero", "1", "t1"))
+
+    async def stale_view(*args, **kwargs):
+        return stale
+
+    # The form was rendered before another client removed the character.
+    monkeypatch.setattr(storyteller, "get_session_view", stale_view)
+    [b for b in at.button if b.label == "Generate image"][1].click().run()
+
+    assert not at.exception
+    assert [error.value for error in at.error] == ["This character is no longer in the story."]
+    assert calls == []
+
+
 def test_prompt_edit_is_not_an_unsaved_story_change(storyteller, tmp_path, monkeypatch):
     storyteller.saves_dir = tmp_path
     _enable_generation(storyteller, monkeypatch)

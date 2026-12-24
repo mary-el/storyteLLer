@@ -29,6 +29,17 @@ _PENDING_DELETE = "pending_character_delete"
 _PENDING_LEAVE = "pending_editor_leave"
 
 
+_EDIT_ERRORS = (ThreadNotFound, CharacterNotFound, EditPending, WorldNotFound)
+
+
+def _edit_error(exc: Exception) -> str:
+    if isinstance(exc, ThreadNotFound):
+        return "This story is no longer available."
+    if isinstance(exc, CharacterNotFound):
+        return "This character is no longer in the story."
+    return str(exc)
+
+
 def _finish_save(
     warning: str | None,
     success_message: str,
@@ -55,12 +66,8 @@ def _commit_edit(
 ) -> None:
     try:
         result = asyncio.run(request)
-    except ThreadNotFound:
-        st.error("This story is no longer available.")
-    except CharacterNotFound:
-        st.error("This character is no longer in the story.")
-    except (EditPending, WorldNotFound) as exc:
-        st.error(str(exc))
+    except _EDIT_ERRORS as exc:
+        st.error(_edit_error(exc))
     else:
         _finish_save(result.save_warning, success_message, image_revision=image_revision)
 
@@ -242,15 +249,16 @@ def _apply_edit(story: Story, edit: dict, character: CharacterObject | None = No
     storyteller = st.session_state.storyteller
     revision = edit["image_revision"]
     if edit["action"] == "generate":
-        if character is None:
-            request = storyteller.generate_world_image(story, prompt=edit["prompt"])
-            message = "World image generated"
-        else:
-            request = storyteller.generate_character_image(
-                story, character.object_id, prompt=edit["prompt"]
-            )
-            message = f"{character.character.name} image generated"
-        _generate_and_attach(request, message, revision, warn_unsaved=edit["warn_unsaved"])
+        request = storyteller.generate_image(
+            st.session_state.user_id,
+            st.session_state.thread_id,
+            object_id=None if character is None else character.object_id,
+            prompt=edit["prompt"],
+        )
+        name = "World" if character is None else character.character.name
+        _generate_and_attach(
+            request, f"{name} image generated", revision, warn_unsaved=edit["warn_unsaved"]
+        )
         return
 
     values = edit["values"]
@@ -288,13 +296,9 @@ def _prepare_image(story_id: str, edit: dict) -> bool:
     if upload is None:
         values["image"] = None
     else:
-        data = upload.getvalue()
-        if len(data) > images.MAX_IMAGE_BYTES:
-            st.error("Image exceeds 10 MiB.")
-            return False
         try:
             values["image"] = images.save_image(
-                st.session_state.storyteller.saves_dir, story_id, data
+                st.session_state.storyteller.saves_dir, story_id, upload.getvalue()
             )
         except images.InvalidImage as exc:
             st.error(str(exc))
@@ -306,12 +310,18 @@ def _prepare_image(story_id: str, edit: dict) -> bool:
 
 
 def _generate_and_attach(
-    coro, success_message: str, revision_key: str, *, warn_unsaved: bool = False
+    request: Coroutine[Any, Any, MutationResult],
+    success_message: str,
+    revision_key: str,
+    *,
+    warn_unsaved: bool = False,
 ) -> None:
-    """Run a Storyteller image generation coroutine and attach the result, or show an error."""
+    """Run an image generation request and report the result."""
     try:
         with st.spinner("Generating image…"):
-            updated = asyncio.run(coro)
+            result = asyncio.run(request)
+    except _EDIT_ERRORS as exc:
+        error = _edit_error(exc)
     except image_generation.MissingImageDescription:
         error = "Add a description and save it before generating an image."
     except image_generation.ImageTimeoutError:
@@ -323,12 +333,9 @@ def _generate_and_attach(
     else:
         if warn_unsaved:
             st.session_state[_EDITOR_NOTICE] = _GENERATION_NOTICE
-        warning = asyncio.run(
-            st.session_state.storyteller.update_story(
-                updated, st.session_state.user_id, st.session_state.thread_id
-            )
+        _finish_save(
+            result.save_warning, success_message, image_revision=revision_key, reset_prompt=True
         )
-        _finish_save(warning, success_message, image_revision=revision_key, reset_prompt=True)
         return
     if warn_unsaved:
         st.warning(_GENERATION_NOTICE)

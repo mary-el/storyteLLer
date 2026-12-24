@@ -1,14 +1,25 @@
 import asyncio
+from io import BytesIO
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, message_to_dict
 from langgraph.types import Interrupt
+from PIL import Image
 
-from app import persistence
+from app import images, persistence
 from app.config import load_app_config
+from app.config.schema import ImageGenerationConfig
 from app.graph import Storyteller
 from app.history import rewound_story
-from app.state.schemas import Character, CharacterObject, Story, StoryEvent, TurnSummary, World
+from app.state.schemas import (
+    Character,
+    CharacterNotFound,
+    CharacterObject,
+    Story,
+    StoryEvent,
+    TurnSummary,
+    World,
+)
 from app.utils import EventResponse, StoryResponse
 
 
@@ -159,6 +170,56 @@ def test_character_edits_return_the_committed_cast_and_protect_other_records(sto
         removed = await storyteller.remove_character(mira.object_id, "1", "t1")
         assert removed.view.story.characters == [other]
         assert removed.view.messages == added.view.messages
+
+    asyncio.run(run())
+
+
+def test_image_operations_change_one_attachment(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    config = load_app_config().model_copy(
+        update={
+            "saves_dir": str(tmp_path),
+            "image_generation": ImageGenerationConfig(model="image-model"),
+        }
+    )
+    storyteller = Storyteller(config=config)
+    with Image.new("RGB", (2, 2), "red") as image, BytesIO() as output:
+        image.save(output, format="PNG")
+        data = output.getvalue()
+
+    async def fake_generate(*, model, prompt, client=None):
+        return data
+
+    monkeypatch.setattr("app.image_generation.generate_image", fake_generate)
+
+    async def run():
+        await storyteller.load(_save_data("Alpha"), "1", "t1")
+        added = await storyteller.add_character(
+            "1", "t1", character=Character(name="Mira", appearance="Tall")
+        )
+        hero = added.view.story.characters[0].object_id
+
+        uploaded = await storyteller.attach_image(data, "1", "t1")
+        filename = uploaded.view.story.world.image
+        assert images.read_image(tmp_path, added.view.story.story_id, filename)
+        assert uploaded.view.story.characters == added.view.story.characters
+
+        generated = await storyteller.generate_image("1", "t1", object_id=hero)
+        assert generated.view.story.characters[0].character.image == filename
+        assert generated.view.story.world == uploaded.view.story.world
+
+        cleared = await storyteller.clear_image("1", "t1", object_id=hero)
+        assert cleared.view.story == added.view.story.with_image(filename)
+        assert images.read_image(tmp_path, cleared.view.story.story_id, filename)
+
+        with pytest.raises(CharacterNotFound):
+            await storyteller.attach_image(data, "1", "t1", object_id="nobody")
+        with pytest.raises(images.ImageTooLarge):
+            await storyteller.attach_image(bytes(images.MAX_IMAGE_BYTES + 1), "1", "t1")
+        storyteller.saves_dir = None
+        with pytest.raises(images.ImageStorageUnavailable):
+            await storyteller.attach_image(data, "1", "t1")
+        assert await storyteller.get_session_view("1", "t1") == cleared.view
 
     asyncio.run(run())
 

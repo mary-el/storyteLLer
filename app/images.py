@@ -21,6 +21,19 @@ class InvalidImage(ValueError):
     """The supplied file could not be accepted as an image attachment."""
 
 
+class ImageTooLarge(InvalidImage):
+    """The supplied file exceeds MAX_IMAGE_BYTES."""
+
+
+class ImageStorageUnavailable(RuntimeError):
+    """There is no save directory to keep attachments in."""
+
+
+def check_size(data: bytes) -> None:
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ImageTooLarge("Image exceeds 10 MiB.")
+
+
 def _image_extension(data: bytes) -> str:
     try:
         with Image.open(BytesIO(data), formats=tuple(_IMAGE_EXTENSIONS)) as image:
@@ -59,7 +72,8 @@ def _image_folder(saves_dir: Path, story_id: str) -> Path:
 
 
 def save_image(saves_dir: Path, story_id: str, data: bytes) -> str:
-    """Validate and store a size-limited upload, returning its generated filename."""
+    """Validate and store an image, returning its generated filename."""
+    check_size(data)
     extension = _image_extension(data)
     filename = f"{sha256(data).hexdigest()}.{extension}"
     folder = _image_folder(saves_dir, story_id)

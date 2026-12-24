@@ -1,15 +1,18 @@
-"""Async client for the OpenAI Images API."""
+"""Generate image attachments with the OpenAI Images API."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 from json import JSONDecodeError
+from pathlib import Path
 
 import openai
 from openai import AsyncOpenAI
 
 from app import images
+from app.config.schema import ImageGenerationConfig
+from app.state.schemas import Character, World
 
 REQUEST_TIMEOUT_SECONDS = 180.0
 
@@ -36,6 +39,54 @@ class ImageTimeoutError(ImageGenerationError):
 
 class InvalidImageResult(ImageGenerationError):
     """The provider returned a missing, malformed, or oversized image."""
+
+
+def require_settings(
+    settings: ImageGenerationConfig | None, saves_dir: Path | None
+) -> ImageGenerationConfig:
+    """Return the generation settings, or raise when generation is unavailable."""
+    if settings is None:
+        raise ImageGenerationUnavailable("Image generation is not enabled.")
+    if saves_dir is None:
+        raise ImageGenerationUnavailable("Image generation requires a save directory.")
+    return settings
+
+
+def compose_prompt(settings: ImageGenerationConfig, subject: World | Character) -> str:
+    """Return the default prompt for an image of `subject`."""
+    description = subject.image_description()
+    if description is None:
+        raise MissingImageDescription("Add a description before generating an image.")
+    if isinstance(subject, World):
+        return settings.world_prompt.format(world=description)
+    return settings.character_prompt.format(character=description)
+
+
+async def generate_attachment(
+    settings: ImageGenerationConfig | None,
+    saves_dir: Path | None,
+    story_id: str,
+    subject: World | Character,
+    *,
+    prompt: str | None = None,
+) -> str:
+    """Generate one image of `subject` and store it, returning the attachment filename.
+
+    `prompt` replaces the composed prompt for this generation only and is used as
+    given. Checks prerequisites before any provider call. Raises ImageGenerationError
+    subclasses for unavailable configuration, a missing description or prompt, or
+    provider and output failures. OSError propagates when the file cannot be written.
+    """
+    settings = require_settings(settings, saves_dir)
+    if prompt is None:
+        prompt = compose_prompt(settings, subject)
+    elif not prompt.strip():
+        raise MissingImageDescription("Enter a prompt before generating.")
+    data = await generate_image(model=settings.model, prompt=prompt)
+    try:
+        return await asyncio.to_thread(images.save_image, saves_dir, story_id, data)
+    except images.InvalidImage as exc:
+        raise InvalidImageResult(str(exc)) from exc
 
 
 def _decode(response: object) -> bytes:
