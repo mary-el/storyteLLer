@@ -6,39 +6,24 @@
 
 ![](media/storyteller_img.png)
 
-Lightweight LangGraph-based storytelling assistant: build a **world**, then run the **story** with rolling memory. Characters are created and updated on the fly, the moment they're mentioned.
+Build a world with a narrator, revise it until it feels right, then play through the story. StoryteLLer remembers the cast, key events and a rolling summary.
 
 ## Highlights
 
-- **Multi-agent LangGraph architecture** — a top-level graph with a story narrator, character agent, and `story_update` archivist, driven by structured JSON routing decisions.
-- **Human-in-the-loop world generation** — the world wizard iterates on user feedback and extracts a structured `World` via [trustcall](https://github.com/hinthornw/trustcall) JSON-patching.
-- **On-demand character agent** — characters are created and patched in the background (trustcall extraction, no interactive wizard) whenever the narrator mentions a new or changed character; the model itself resolves which character each mention refers to, using the full character list.
-- **Rolling story memory** — a `Story` aggregate in graph state (world, characters, rolling summary, events, and one summary snapshot per story turn) that the narrator sees each turn and that is saved to disk.
-- **Rewrite a message** — edit an earlier user line and continue from there. That line and everything after it are dropped, including later events; the world and characters stay.
-- **Dual interfaces** — an interactive CLI and a Streamlit app (chat plus a world/character editor), both with auto-save/load persistence.
-- **Provider-agnostic LLM setup** — works with any OpenAI-compatible endpoint (Groq, OpenAI, local servers) via a single YAML config.
+- **Play locally** with the CLI, Streamlit or FastAPI. All three use the same LangGraph workflow and save format.
+- **Direct the story** in Streamlit or over HTTP. Rewrite a previous line, edit the world and cast, and lock fields against automatic changes.
+- **Illustrate a scene** with uploaded images or optional image generation for worlds and characters.
+- **Choose a chat provider** through one YAML file. The narrator and agents use the same OpenAI-compatible endpoint.
 
 ## Setup
 
-Requires Python 3.12+. With [uv](https://docs.astral.sh/uv/) (recommended):
-
-```bash
-uv sync
-```
-
-Or with pip:
-
-```bash
-pip install -e .
-```
-
-Copy [`.env.example`](.env.example) to `.env` and add your API key:
+Use Python 3.12+ and [uv](https://docs.astral.sh/uv/). Run `uv sync` from the repository root, or install with `pip install -e .` in an active virtual environment. Copy [`.env.example`](.env.example) to `.env` and add the key for your chat provider.
 
 ```env
 OPENAI_API_KEY=your_key_here
 ```
 
-The default provider and model come from `llm.base_url` and `llm.model` in [`app/config/default.yaml`](app/config/default.yaml). To use another OpenAI-compatible provider, set those fields and use its key for `OPENAI_API_KEY`. Set `APP_CONFIG_PATH` to load your own YAML configuration.
+Set `llm.base_url` and `llm.model` in [the bundled configuration](app/config/default.yaml) or set `APP_CONFIG_PATH` to your own YAML file. Use `story_narrator.max_previous_events` to limit recent events in the narrator and archive prompts. Older files with `story_update.event_history_length` still load. That key is ignored.
 
 ### Image generation settings
 
@@ -53,44 +38,32 @@ Setting only `model` uses the default prompts. Add `world_prompt` or `character_
 
 ## Run
 
-**CLI**
+### CLI
 
 ```bash
-python -m app.main
-python -m app.main --user-id user123
+uv run python -m app.main
+uv run python -m app.main --user-id user123
 ```
 
-Type `/load` to pick a saved world and resume. Type `exit` or `quit` to finish. When the world wizard asks for feedback, type `done` to approve the current draft or retry world creation. During the story, `done` exits.
+Describe the world, then give feedback or type `done` to approve the draft. If extraction fails, type `done` again or revise the setting. If narration fails, resend your last line, including `done` after approval.
 
-If narration fails, resend your last line, including `done` if you just approved the world.
+Use `/load` to resume a save. Type `exit` or `quit` to finish. During normal story play, `done` also exits.
 
-**Streamlit UI**
+### Streamlit
 
 ```bash
-streamlit run app/ui.py
+uv run streamlit run app/ui.py
 ```
 
-Two pages, sharing the current story:
+**Chat** shows the transcript and a sidebar with the world, cast, images, summary and events. Use **New Story** to start a fresh thread or **Load a world** to resume a save. **Retry** resubmits a failed turn. **Rewrite** copies a previous line into the composer. Confirming removes that line and everything after it, rolls back events and summaries, and narrates your replacement. The current world and cast stay in place.
 
-- **Chat** — play the story. The sidebar shows phase, world, characters, rolling summary, and events. Saved world and character images appear above their details.
-- **World & Characters** — edit the current story's world and each character. Lock a field to keep the narrator from overwriting it; you can still change it here. Add a character or delete one from the same page.
+**Edit world & characters** opens the editor. Add or delete characters, edit text, and lock fields against automatic changes. You can still edit a locked field yourself. **Save world** and **Save character** apply text, locks and any staged upload or clear together. The next turn uses those changes.
 
-Chat actions:
+- Upload a still PNG, JPEG or WebP, or choose **Clear image** to stage removal. **Undo clear** cancels removal. Click a saved image to download it.
+- **Generate image** uses the last saved details. Resolve any staged upload or clear first. Edit **Generation prompt** for a one-time override or use **Reset prompt** to restore the default. A failed generation keeps your attachment and drafts.
+- **Back to Chat** asks before discarding unsaved edits. Choose **Keep editing** or **Discard and leave**. Reloading or closing the tab can discard drafts.
 
-- **New Story** — start a fresh session on a new thread (old saves stay on disk).
-- **Load a world** — resume a saved story; chat history is restored from the save file.
-- **Rewrite** (✍) — copies that line into the composer. Sending asks you to confirm: this message and everything after it will be removed, including later events; the world and characters stay. Confirm rewinds to that line and narrates the edited text. Cancel restores the normal chat box.
-- **Retry** — resends the submitted text after a narration error.
-
-World creation starts automatically on first load (same bootstrap as the CLI). Saving an edit on **World & Characters** updates live graph state and the save file, so the next turn uses the change.
-
-Choose a PNG, JPEG, or WebP file in the world or character form to add or replace its image. Click **Clear image** to stage removal or **Undo clear** to keep the attachment. **Save world** or **Save character** applies the image change along with your text and lock edits. Clearing keeps the file on disk.
-
-Click **Generate image** to create an illustration from the last saved description (the world `description` or a character `appearance`); unsaved text in the form is not used. The button needs `image_generation` configured and a save directory, and it is disabled while the world wizard is paused. Resolve a staged upload or clear before generating. A generation error keeps the current attachment and your draft edits. Open **Generation prompt** under the buttons to see the full prompt that will be sent. Edit it to change the next generation only (it is not saved with the story), or press **Reset prompt** to go back to the default built from the saved description. A blank prompt is rejected. Click an image to download it.
-
-Open the editor with **Edit world & characters** in Chat. **Back to Chat** asks for confirmation if any world or character has unsaved text, lock, or image edits. Choose **Keep editing** to keep your drafts or **Discard and leave** to return to Chat and discard them. A generation prompt override applies to image generation only. Reloading or closing the browser tab can discard drafts.
-
-**HTTP API**
+### HTTP API
 
 ```bash
 uv run uvicorn app.api:app --reload
@@ -100,15 +73,15 @@ A FastAPI wrapper around `Storyteller`. Interactive docs are at `http://localhos
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/threads` | Start a thread; returns `thread_id` and the greeting |
-| `POST` | `/threads/{thread_id}/turns` | Send `{"message": "..."}`; streams the turn over SSE |
+| `POST` | `/threads` | Start a thread and receive `thread_id` and the greeting |
+| `POST` | `/threads/{thread_id}/turns` | Send `{"message": "..."}` and stream the turn over SSE |
 | `GET` | `/threads/{thread_id}/state` | Phase, turn, story, pending prompt, chat history (each message includes `id`) |
-| `POST` | `/threads/{thread_id}/rewind` | Drop a user message and everything after it; body `{"user_message_id": "..."}`; returns the truncated thread state and does not narrate |
+| `POST` | `/threads/{thread_id}/rewind` | Send `{"user_message_id": "..."}` to drop that line and all later messages without narrating |
 | `PATCH` | `/threads/{thread_id}/world` | Replace the world and its locked fields |
 | `PUT`, `GET`, `DELETE` | `/threads/{thread_id}/world/image` | Upload, fetch, or clear the world image |
 | `POST` | `/threads/{thread_id}/world/image/generate` | Generate and attach a world image from the saved description, or from an optional `{"prompt": "..."}` body |
 | `GET` | `/threads/{thread_id}/world/image/prompt` | The default prompt generation would use for the saved world |
-| `POST` | `/threads/{thread_id}/characters` | Append a character; the server assigns `object_id` |
+| `POST` | `/threads/{thread_id}/characters` | Append a character with a server-assigned `object_id` |
 | `PATCH` | `/threads/{thread_id}/characters/{object_id}` | Replace one character and its locked fields |
 | `PUT`, `GET`, `DELETE` | `/threads/{thread_id}/characters/{object_id}/image` | Upload, fetch, or clear a character image |
 | `POST` | `/threads/{thread_id}/characters/{object_id}/image/generate` | Generate and attach a character portrait from the saved appearance, or from an optional `{"prompt": "..."}` body |
@@ -117,124 +90,104 @@ A FastAPI wrapper around `Storyteller`. Interactive docs are at `http://localhos
 | `GET` | `/saves` | List saved stories, newest first |
 | `POST` | `/saves/{story_id}/resume` | Load a save into a new thread |
 
-A turn streams `node` events as graph steps finish, then one `message` event (`text`, `awaiting_feedback`) or an `error`, then `done`. Sending a second turn to a thread while one is running returns `409`.
+A turn streams `node` events as graph steps finish, then a `message` with `text` and `awaiting_feedback` or an `error`, then `done`. Retry a failed submission by sending it again. A failed draft or revision leaves the transcript unchanged. An approved world stays in the thread if the opening narration fails.
 
-After a narration error, send the same message again to retry. The failed submission is removed from the transcript. An approved world stays in the thread if the opening narration fails.
+Thread state includes the active wizard transcript, message IDs and any pending prompt. Rewind uses a user message ID. An unknown or non-user ID returns `404`. Send the replacement with the turns route. Rewinding wizard feedback keeps the earlier draft available for revision.
 
-If autosave fails, the turn's `message` event or the edit or rewind response includes a `save_warning`. The updated story is usable in memory and the next successful save writes the current state.
+World and character patches replace text and locks. Omitted text fields use their schema defaults, omitted locks become an empty list and existing images stay attached. Character creation accepts an empty body. Deletion preserves the order of the remaining cast. Invalid lock fields return `422`.
 
-Rewind uses the `id` from thread state. An unknown id, or an id that is not a user message, returns `404`. A rewind while a turn is running returns `409`. After rewind, send the edited text with the turns route.
+Edits and rewinds return the same fields as `GET /threads/{thread_id}/state`. If autosave fails, the response or turn's `message` event also includes `save_warning`. A concurrent write to the same thread returns `409`. While the wizard awaits feedback, story edits are disabled.
 
-Thread state includes the active wizard transcript while world setup is paused. Rewinding wizard feedback keeps the earlier draft and lets the next submitted message continue the wizard.
+Image uploads take one multipart `file` up to 10 MiB and 20 megapixels. Fetching an image returns its bytes with the matching media type or `404` if unavailable. Clearing sets the reference to `null` and can be repeated.
 
-World and character patches replace the editable text fields (omitted fields use schema defaults) and write the save file. The optional `image` filename in story state is preserved by text edits.
+Generation needs a save directory, `image_generation` settings and an OpenAI API key. The default prompt uses the subject's saved text fields, skipping blank and `Unknown` values. It requires a world description or character appearance. Fetch that prompt with `GET .../image/prompt` or pass `{"prompt": "..."}` to override it for one request. A generation failure keeps the current attachment.
 
-Image uploads take a single multipart `file` and return the updated thread state. They accept still PNG, JPEG, and WebP files up to 10 MiB and 20 megapixels. Files go in `<saves_dir>/<story_id>.images/` under content-based filenames, and replacing an attachment keeps the previous file. Copy the image folder with the JSON file when moving a story.
-
-`POST /threads/{thread_id}/world/image/generate` takes an optional body `{"prompt": "..."}`. Without it, it builds the `world_prompt` from every saved world text field (`name`, `description`, `history`, and so on, skipping blank or `Unknown` ones; the description must be set), asks the image model for one image, and attaches it like an upload. It needs `image_generation` configured and a save directory, with `OPENAI_API_KEY` in the environment. It returns the updated thread state, including any `save_warning`, and keeps the previous file when regenerating. A supplied `prompt` replaces the composed prompt for that request only; it is sent as written, is not stored, and a blank one returns `422` without calling the provider. Fetch the composed default with the matching `GET .../image/prompt` route to prefill an editor. Errors leave the current attachment unchanged and release the thread lock:
-
-`POST /threads/{thread_id}/characters/{object_id}/image/generate` works the same way for one character. It uses `character_prompt` with that character's saved text fields, requires an `appearance`, and changes only that character's image. Unknown characters return `404` and a blank or `Unknown` appearance returns `422`; both skip the provider.
-
-| Status | Cause |
+| Generation status | Cause |
 | --- | --- |
-| `404` | Thread, world, or character not found |
-| `409` | Another write or turn is in progress, a chat step is pending, generation is not configured, or there is no save directory |
-| `422` | The world description is blank or `Unknown` |
-| `502` | The image provider failed or returned an invalid image |
-| `504` | The provider did not respond within 180 seconds |
-| `500` | The image file could not be written |
+| `404` | Thread, world or character missing |
+| `409` | Thread busy, chat step pending, generation disabled or no save directory |
+| `422` | Missing description or appearance for the default prompt, or a blank override |
+| `502` | Provider failure or invalid image |
+| `504` | Provider timeout after 180 seconds |
+| `500` | Image file could not be written |
 
-Fetching an image returns its bytes with the matching image media type, or `404` if the attachment is unavailable. Clearing an image sets the reference to `null`, keeps the file on disk, and returns the updated thread state. Repeated clears succeed.
-
-Creating a character appends one with a server-assigned id. An empty body uses schema defaults. Deleting a character removes that id and keeps the rest of the cast in order. These edits return `409` while a turn is running or the world wizard is waiting for feedback, `404` when the thread has no world yet (or the character id is unknown), and `422` for an invalid lock field.
+After starting a thread, replace `<thread_id>` with its ID to send the first turn.
 
 ```bash
-curl -N -X POST localhost:8000/threads/<thread_id>/turns \
+curl -N -X POST "localhost:8000/threads/<thread_id>/turns" \
   -H "Content-Type: application/json" -d '{"message": "A foggy fishing village"}'
 ```
 
-Threads live in memory and are lost on restart; saves on disk are not.
-
 ## Saves
 
-Stories are **auto-saved** after each turn once a world exists, after a manual edit on **World & Characters**, and after a rewind. Files go to `saves/<story_id>.json` (configurable via `saves_dir` in config). Each file holds the full graph state: story aggregate (including field locks and per-turn summary snapshots), messages, phase, turn, and thread id.
+Live threads belong to the running process. To switch interfaces or continue after a restart, resume the story from the same `saves_dir` (default `saves`). Once a world exists, successful turns, edits and rewinds autosave to `<story_id>.json`. The file contains the story, transcript, phase and save metadata. Loading rebuilds the thread and counts player messages, including wizard feedback, to determine the turn.
 
-On load, checkpoint state is rebuilt from the saved `Story`.
+Keep `<story_id>.images/` beside the JSON when copying a save. The world and characters store filenames. Clearing or replacing an attachment keeps the old file on disk.
 
-Autosave replaces the previous file after the new file is complete. If saving fails, the CLI and Streamlit report that changes are only in memory.
+If autosave fails, the previous file stays intact. The current thread retains your changes in memory. The next successful save writes them to disk.
 
 ## Pipeline overview
 
-1. **World (once)** — Until `story.world` is set, each new user turn starts at `generate_world`. Once extraction succeeds, `finalize_world` stores the `World` in [`Story`](app/state/schemas.py) and sets `phase` to `story`.
-2. **Story** — Every turn after that goes to the `story` narrator, which always writes a reply and may additionally flag:
-   - **`character_commands`** — one plain-language line per character newly introduced or changed this turn (no ids); routes (in parallel with the below) to `character_agent`, which resolves each command in its own trustcall call against the full character list and either patches an existing character or creates a new one.
-   - **`add_event`** — a key event worth archiving; routes (in parallel) to `archive`.
-   - Otherwise (no character changes, no event) — falls straight through to `finalize_turn`.
+The CLI, Streamlit and FastAPI use the same [`Storyteller` service](app/graph.py). Each thread has its own LangGraph checkpoint. `tell_stream` uses that checkpoint to decide whether to draft a world, resume feedback or narrate a story turn. The CLI reads the final result, Streamlit shows live previews, and FastAPI streams progress over SSE.
 
-`character_agent` and `archive` fan back into `finalize_turn`, which stamps the summary/event with the current user-message number and appends a summary snapshot.
+- **Read** with `get_session_view`. A [`SessionView`](app/state/schemas.py) contains the story, phase, turn, chat messages, feedback status and pending prompt. During world creation it includes the paused wizard's transcript. `get_state` returns the JSON representation.
+- **Edit** through `update_world`, `add_character`, `update_character` and `remove_character`. Streamlit and FastAPI share these operations. Edits and rewinds return a `MutationResult` with the view from the checkpoint used for autosave and any save warning.
+- **Manage images** with [shared validation and storage](app/images.py). The [generation module](app/image_generation.py) builds the prompt, calls the provider and stores the image. `Storyteller` attaches the filename to the selected world or character after storage succeeds.
 
 ## Memory
 
-The `Story` aggregate on graph state holds `world`, `characters`, `summary`, `events`, and `turn_summaries`. After a turn flagged with `add_event`, `archive` refreshes `Story.summary` and appends a `StoryEvent`. Every story turn also stores a snapshot of the summary, title, and the user message that produced it. The narrator still reads the latest `summary`. The same aggregate is what gets written to the save file.
+The [narrator](app/story_workflow.py) reads the current world and cast from `Story`, along with the rolling summary and recent events. The world creation message signals that play can begin. Older saves containing a full world description in that message are normalized for model input without changing the transcript.
 
-Turn numbers are one-based user-message positions, including world setup. Assistant and system messages do not count. The API and saved session's `turn` are derived from the transcript; there is no separate counter.
-
-Rewriting user message N drops that message and every graph message after it, along with events and summary snapshots numbered N or later. The summary and title roll back to the latest retained snapshot, or their initial values if none remains. The replacement message and its reply stay at turn N. The world, characters, and field locks stay.
-
-During story play, `character_agent` handles each of the narrator's plain-language commands with its own trustcall call (inserts enabled) — passing every existing character (tagged with its own id) alongside it — so the model decides, per command, whether to patch an existing character or create a new one. Processing sequentially also means a later command in the same turn can see a character a prior command in that turn just created. Locked fields on a patched character are restored from the previous value, so the narrator cannot overwrite them.
+[Rewind](app/history.py) removes the selected player message, later messages, and events and summary snapshots from that turn onward. The title and summary revert to the last retained snapshot or their initial values. The world, cast, locks and attachments stay intact.
 
 ## Top-level graph (`StorytellerState`)
 
 ```mermaid
 flowchart TD
   START --> nextStart[next_after_start]
-  nextStart -->|no_messages| greeting
-  nextStart -->|no_world| generate_world
-  nextStart -->|world_exists| story
+  nextStart -->|fresh thread| greeting
+  nextStart -->|world input| generate_world
+  nextStart -->|world exists| story
   generate_world --> finalize_world
   finalize_world --> story
   greeting --> END
   story -->|character_commands| character_agent
   story -->|add_event| archive
+  story -->|no commands or event| finalize_turn
   story -->|narration failed| END
   character_agent --> finalize_turn
   archive --> finalize_turn
   finalize_turn --> END
 ```
 
+The [character agent](app/agents/character_agent.py) processes commands in order so each can see earlier changes. It restores locked fields on automatic updates. The archive branch can run in parallel. `finalize_turn` records any event and one title and summary snapshot per successful story turn.
+
 ## World subgraph (`WorldGenerator`)
 
 ```mermaid
 flowchart TD
+  START --> initialize_object
   initialize_object --> generate_description
   human_feedback -->|revision| generate_description
   human_feedback -->|done| extract
   generate_description -->|draft| human_feedback
   generate_description -->|approval| extract
   extract -->|success| END
-  extract -->|failure| human_feedback
+  extract -->|extraction failed| human_feedback
 ```
 
 ## Development
 
-Install dev tools and run the test suite:
-
 ```bash
-uv sync
-uv run pytest
-```
-
-Formatting, linting, and tests are handled by pre-commit (black, isort, autoflake, flake8, pytest):
-
-```bash
+uv sync --dev
+uv run pytest -q
 uv run pre-commit run --all-files
 ```
 
-CI runs both on every push and pull request.
+The [pre-commit hooks](.pre-commit-config.yaml) run Black, isort, autoflake, flake8 and pytest. Tests stub the model providers and disable tracing.
 
 ## Future ideas
 
-- Long-term memory via the MCP memory server (`@modelcontextprotocol/server-memory`)
-- Share or export worlds and characters across stories
-- Character portrait generation from a description
-- Vite + TypeScript frontend alongside the CLI and Streamlit UI
+- Search long-term memory across stories with an MCP memory server.
+- Share or export worlds and characters across stories.
+- Add a Vite and TypeScript client for the HTTP API.

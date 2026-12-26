@@ -31,7 +31,6 @@ class StoryUpdateConfig(BaseModel):
         ge=1,
         description="Max tokens of conversation passed to the character agent",
     )
-    event_history_length: int = Field(default=10, ge=1)
 
 
 class ObjectGeneratorConfig(BaseModel):

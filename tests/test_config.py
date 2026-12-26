@@ -32,6 +32,20 @@ class TestDefaultConfig:
         config = load_app_config(path)
         assert config.story_narrator.system_prompt == "narrate"
 
+    def test_legacy_event_history_length_is_ignored(self, tmp_path):
+        update = {
+            **MINIMAL_CONFIG["story_update"],
+            "event_history_length": 7,
+            "max_trim_tokens": 512,
+        }
+        path = tmp_path / "legacy.yaml"
+        legacy = {**MINIMAL_CONFIG, "story_update": update}
+        path.write_text(yaml.safe_dump(legacy), encoding="utf-8")
+
+        config = load_app_config(path)
+        assert config.story_update.max_trim_tokens == 512
+        assert "event_history_length" not in config.story_update.model_dump()
+
     def test_env_var_path(self, tmp_path, monkeypatch):
         image_generation = {
             "model": "image-model",
