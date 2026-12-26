@@ -3,7 +3,7 @@ from io import BytesIO
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, message_to_dict
-from langgraph.types import Interrupt
+from langchain_openai import ChatOpenAI
 from PIL import Image
 
 from app import images, persistence
@@ -20,6 +20,7 @@ from app.state.schemas import (
     TurnSummary,
     World,
 )
+from app.story_workflow import finalize_turn_node
 from app.utils import EventResponse, StoryResponse
 
 
@@ -41,33 +42,29 @@ def _save_data(title: str) -> dict:
     }
 
 
-def _config(thread_id: str) -> dict:
-    return {"configurable": {"user_id": "1", "thread_id": thread_id}}
-
-
 class TestLoadIsolation:
     def test_load_keeps_other_threads(self, storyteller):
         async def run():
             await storyteller.load(_save_data("Alpha"), "1", "t1")
             await storyteller.load(_save_data("Beta"), "1", "t2")
             return (
-                await storyteller.graph.aget_state(_config("t1")),
-                await storyteller.graph.aget_state(_config("t2")),
+                await storyteller.get_session_view("1", "t1"),
+                await storyteller.get_session_view("1", "t2"),
             )
 
-        snap1, snap2 = asyncio.run(run())
-        assert snap1.values["story"].title == "Alpha"
-        assert snap2.values["story"].title == "Beta"
+        first, second = asyncio.run(run())
+        assert first.story.title == "Alpha"
+        assert second.story.title == "Beta"
 
     def test_reload_same_thread_replaces_state(self, storyteller):
         async def run():
             await storyteller.load(_save_data("Alpha"), "1", "t1")
             await storyteller.load(_save_data("Beta"), "1", "t1")
-            return await storyteller.graph.aget_state(_config("t1"))
+            return await storyteller.get_session_view("1", "t1")
 
-        snap = asyncio.run(run())
-        assert snap.values["story"].title == "Beta"
-        assert len(snap.values["messages"]) == 2
+        view = asyncio.run(run())
+        assert view.story.title == "Beta"
+        assert len(view.messages) == 2
 
 
 @pytest.fixture
@@ -105,8 +102,8 @@ class TestUpdateStory:
     def test_updates_state_and_next_turn_uses_it(self, storyteller, scripted_narrator):
         async def run():
             await storyteller.load(_save_data("Alpha"), "1", "t1")
-            snap = await storyteller.graph.aget_state(_config("t1"))
-            edited = snap.values["story"].model_copy(
+            view = await storyteller.get_session_view("1", "t1")
+            edited = view.story.model_copy(
                 update={"world": World(name="Edited"), "world_locked_fields": ["name"]}
             )
             await storyteller.update_story(edited, "1", "t1")
@@ -129,8 +126,8 @@ class TestUpdateStory:
 
         async def run():
             await st.load(_save_data("Alpha"), "1", "t1")
-            snap = await st.graph.aget_state(_config("t1"))
-            edited = snap.values["story"].model_copy(update={"title": "Renamed"})
+            view = await st.get_session_view("1", "t1")
+            edited = view.story.model_copy(update={"title": "Renamed"})
             await st.update_story(edited, "1", "t1")
             return edited.story_id
 
@@ -224,14 +221,31 @@ def test_image_operations_change_one_attachment(monkeypatch, tmp_path):
     asyncio.run(run())
 
 
-class TestReplyText:
-    def test_interrupt_tuple_uses_draft(self):
-        interrupts = (Interrupt(value={"draft": "A misty world.", "hint": "edit?"}),)
-        assert Storyteller._reply_text({}, interrupts) == "A misty world."
+def test_feedback_and_replies_follow_the_active_thread(storyteller, scripted_narrator, monkeypatch):
+    drafts = iter(["A misty world.", "A snowy world."])
 
-    def test_no_interrupt_uses_last_ai_message(self):
-        values = {"messages": [HumanMessage(content="hi"), AIMessage(content="hello")]}
-        assert Storyteller._reply_text(values, ()) == "hello"
+    async def describe_world(self, messages):
+        return AIMessage(content=next(drafts))
+
+    monkeypatch.setattr(ChatOpenAI, "ainvoke", describe_world)
+
+    async def run():
+        await storyteller.init("1", "wizard")
+        await storyteller.load(_save_data("Alpha"), "1", "play")
+        draft = await storyteller.tell_result("An island", "1", "wizard")
+        assert draft["awaiting_feedback"] and draft["text"] == "A misty world."
+
+        reply = await storyteller.tell_result("Look around", "1", "play")
+        assert not reply["awaiting_feedback"] and reply["text"] == "The fog lifts."
+        paused = await storyteller.get_session_view("1", "wizard")
+        assert paused.awaiting_feedback and paused.pending_prompt == draft["text"]
+
+        assert await storyteller.tell("Add snow", "1", "wizard") == "A snowy world."
+        playing = await storyteller.get_session_view("1", "play")
+        assert not playing.awaiting_feedback and playing.pending_prompt is None
+        assert playing.messages[-1].content == reply["text"]
+
+    asyncio.run(run())
 
 
 class TestGetState:
@@ -297,7 +311,7 @@ class TestGetState:
 
 
 class TestTurnSummaries:
-    def test_copies_summary_forward_when_archive_does_not_run(self, storyteller):
+    def test_copies_summary_forward_when_archive_does_not_run(self):
         story = Story(
             title="Voyage",
             summary="A voyage",
@@ -305,7 +319,7 @@ class TestTurnSummaries:
         )
 
         result = asyncio.run(
-            storyteller.finalize_turn_node(
+            finalize_turn_node(
                 {
                     "messages": [
                         HumanMessage(content="look around", id="msg-1"),
@@ -326,10 +340,10 @@ class TestTurnSummaries:
             TurnSummary(turn=1, summary="A voyage", title="Voyage", user_message_id="msg-1")
         ]
 
-    def test_archive_summary_is_kept_and_copied_on_the_next_turn(self, storyteller):
+    def test_archive_summary_is_kept_and_copied_on_the_next_turn(self):
         story = Story(title="Voyage", summary="A voyage", world=World(name="Ithaca"))
         first = asyncio.run(
-            storyteller.finalize_turn_node(
+            finalize_turn_node(
                 {
                     "messages": [HumanMessage(content="look", id="msg-1")],
                     "story": story,
@@ -355,7 +369,7 @@ class TestTurnSummaries:
         ]
 
         second = asyncio.run(
-            storyteller.finalize_turn_node(
+            finalize_turn_node(
                 {
                     "messages": [
                         HumanMessage(content="look", id="msg-1"),

@@ -15,7 +15,6 @@ from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
-from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, StateSnapshot, StreamMode
 from pydantic import BaseModel
 from pydantic_core import from_json
@@ -37,7 +36,6 @@ from app.state.schemas import (
     validate_lock_fields,
 )
 from app.story_workflow import FINALIZE_TURN, build_story_graph
-from app.story_workflow import finalize_turn_node as _finalize_turn_node
 from app.utils import (
     STRUCTURED_OUTPUT_ERROR,
     invoke_structured,
@@ -95,48 +93,26 @@ class Storyteller:
         self.saves_dir = Path(self.config.saves_dir) if self.config.saves_dir else None
         self.llm = ChatOpenAI(**self.config.llm)
         self.checkpointer = MemorySaver() if not langdev else None
-        self.langdev = langdev
-        self.character_agent = CharacterAgent(
-            self.llm,
-            app_config=self.config,
+        character_agent = CharacterAgent(self.llm, app_config=self.config)
+        world_generator = WorldGenerator(self.llm, self.checkpointer, app_config=self.config)
+        self.graph = build_story_graph(
+            config=self.config,
+            invoke=self._invoke_story_model,
+            world_graph=world_generator.graph,
+            character_node=character_agent.run,
+            checkpointer=self.checkpointer,
         )
-        self.world_generator = WorldGenerator(
-            self.llm,
-            self.checkpointer,
-            app_config=self.config,
-        )
-        self.graph = self.build_graph()
-        self.waiting_for_feedback = False
-
-    finalize_turn_node = staticmethod(_finalize_turn_node)
 
     async def _invoke_story_model[
         Response: BaseModel
     ](self, schema: type[Response], messages: list[BaseMessage]) -> Response:
         return await invoke_structured(self.llm, schema, messages)
 
-    def build_graph(self) -> CompiledStateGraph:
-        return build_story_graph(
-            config=self.config,
-            invoke=self._invoke_story_model,
-            world_graph=self.world_generator.graph,
-            character_node=self.character_agent.run,
-            checkpointer=self.checkpointer,
-        )
-
     async def init(self, user_id: str, thread_id: str | None = None) -> str:
         """Emit the fixed greeting for a fresh session; must be called before the first tell()."""
         config = _thread_config(user_id, thread_id)
         result = await self.graph.ainvoke({"user_id": user_id}, config)
         return visible_response(result.get("messages", []))
-
-    async def arun(self, query: str | Command, user_id: str, thread_id: str | None = None) -> dict:
-        """Invoke the graph with a user message or a resume Command."""
-        if isinstance(query, Command):
-            input_data = query
-        else:
-            input_data = {"messages": [HumanMessage(content=query)], "user_id": user_id}
-        return await self.graph.ainvoke(input_data, _thread_config(user_id, thread_id))
 
     def _auto_save(self, values: dict, config: RunnableConfig) -> str | None:
         """Persist current state and return a warning if the save fails."""
@@ -175,8 +151,6 @@ class Storyteller:
         self, query: str, user_id: str, thread_id: str | None = None, *, stream_text: bool = False
     ) -> AsyncIterator[dict]:
         """Stream node events and optional reply previews, then a message or error."""
-        # Check checkpoint for pending interrupts — avoids stale in-memory flag sending
-        # normal story turns as Command(resume) into the object generator subgraph.
         config = _thread_config(user_id, thread_id)
         try:
             snap = await self.graph.aget_state(config)
@@ -222,8 +196,6 @@ class Storyteller:
                     preview = visible
                     yield {"type": "preview", "text": visible}
             snap = await self.graph.aget_state(config)
-            awaiting_feedback = bool(snap.interrupts)
-            self.waiting_for_feedback = awaiting_feedback
             draft_failed = any(
                 isinstance(item.value, dict) and item.value.get("draft_failed")
                 for item in snap.interrupts
@@ -233,7 +205,7 @@ class Storyteller:
                 event = {
                     "type": "message",
                     "text": self._reply_text(snap.values, snap.interrupts),
-                    "awaiting_feedback": awaiting_feedback,
+                    "awaiting_feedback": bool(snap.interrupts),
                 }
                 if save_warning:
                     event["save_warning"] = save_warning
