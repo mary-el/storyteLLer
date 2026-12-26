@@ -1,4 +1,5 @@
 import uuid
+from collections.abc import Callable
 from typing import Annotated, Any, Literal, NotRequired, Optional, TypeVar
 
 from langgraph.graph import MessagesState
@@ -130,10 +131,9 @@ class Story(BaseModel):
         replace_image: bool = False,
     ) -> "Story":
         """Replace text and locks, keeping the attachment unless explicitly edited."""
-        if self.world is None:
-            raise WorldNotFound("No world yet. Create one in Chat first.")
+        current = self._require_world()
         if not replace_image:
-            world = world.model_copy(update={"image": self.world.image})
+            world = world.model_copy(update={"image": current.image})
         return self.model_copy(
             update={
                 "world": world,
@@ -144,34 +144,40 @@ class Story(BaseModel):
     def find_character(self, object_id: str) -> CharacterObject | None:
         return next((entry for entry in self.characters if entry.object_id == object_id), None)
 
-    def image_target(self, object_id: str | None = None) -> World | Character:
-        """Return the world, or the character with `object_id`, that an image belongs to."""
-        if self.world is None:
-            raise WorldNotFound("No world yet. Create one in Chat first.")
-        if object_id is None:
-            return self.world
+    def _require_character(self, object_id: str) -> CharacterObject:
         entry = self.find_character(object_id)
         if entry is None:
             raise CharacterNotFound(object_id)
-        return entry.character
+        return entry
+
+    def _require_world(self) -> World:
+        if self.world is None:
+            raise WorldNotFound("No world yet. Create one in Chat first.")
+        return self.world
+
+    def image_target(self, object_id: str | None = None) -> World | Character:
+        """Return the world, or the character with `object_id`, that an image belongs to."""
+        world = self._require_world()
+        if object_id is None:
+            return world
+        return self._require_character(object_id).character
 
     def with_image(self, filename: str | None, object_id: str | None = None) -> "Story":
         """Return a copy with one record's attachment replaced, or cleared with None."""
         record = self.image_target(object_id).model_copy(update={"image": filename})
         if object_id is None:
             return self.model_copy(update={"world": record})
-        return self.model_copy(
-            update={
-                "characters": [
-                    (
-                        entry.model_copy(update={"character": record})
-                        if entry.object_id == object_id
-                        else entry
-                    )
-                    for entry in self.characters
-                ]
-            }
+        return self._replace_character(
+            object_id, lambda entry: entry.model_copy(update={"character": record})
         )
+
+    def _replace_character(
+        self, object_id: str, replace: Callable[[CharacterObject], CharacterObject]
+    ) -> "Story":
+        characters = [
+            replace(entry) if entry.object_id == object_id else entry for entry in self.characters
+        ]
+        return self.model_copy(update={"characters": characters})
 
     def add_character(
         self,
@@ -194,9 +200,7 @@ class Story(BaseModel):
         replace_image: bool = False,
     ) -> "Story":
         """Return a copy preserving the character's position and any unedited image."""
-        current = self.find_character(object_id)
-        if current is None:
-            raise CharacterNotFound(object_id)
+        current = self._require_character(object_id)
         if not replace_image:
             character = character.model_copy(update={"image": current.character.image})
         replacement = CharacterObject(
@@ -204,19 +208,11 @@ class Story(BaseModel):
             character=character,
             locked_fields=list(locked_fields or []),
         )
-        return self.model_copy(
-            update={
-                "characters": [
-                    replacement if existing.object_id == object_id else existing
-                    for existing in self.characters
-                ]
-            }
-        )
+        return self._replace_character(object_id, lambda _: replacement)
 
     def remove_character(self, object_id: str) -> "Story":
         """Return a copy without the character with this id. Order of the rest is kept."""
-        if self.find_character(object_id) is None:
-            raise CharacterNotFound(object_id)
+        self._require_character(object_id)
         return self.model_copy(
             update={
                 "characters": [

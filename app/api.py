@@ -9,8 +9,8 @@ import asyncio
 import json
 import os
 import uuid
-from contextlib import asynccontextmanager
-from typing import Annotated, Any, AsyncGenerator, AsyncIterator, Optional
+from contextlib import asynccontextmanager, contextmanager
+from typing import Annotated, Any, AsyncGenerator, AsyncIterator, Iterator, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,10 +28,10 @@ from app.state.schemas import (
     CharacterNotFound,
     ChatMessage,
     MutationResult,
+    SessionView,
     Story,
     World,
     WorldNotFound,
-    coerce_story,
     validate_lock_fields,
 )
 from app.utils import logger
@@ -190,19 +190,23 @@ async def _read_image_upload(request: Request) -> bytes:
 ImageUpload = Annotated[bytes, Depends(_read_image_upload)]
 
 
-def _image_target(state: dict, object_id: str | None) -> tuple[Story, World | Character]:
-    """Resolve the record a read route refers to."""
-    story = coerce_story(state["story"])
-    if story is None:
-        raise HTTPException(status_code=404, detail="No world yet. Create one in Chat first.")
+@contextmanager
+def _story_errors() -> Iterator[None]:
     try:
-        return story, story.image_target(object_id)
+        yield
     except WorldNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
     except CharacterNotFound as exc:
         raise HTTPException(
             status_code=404, detail=f"Character '{exc.object_id}' not found"
         ) from None
+
+
+def _image_target(view: SessionView, object_id: str | None) -> tuple[Story, World | Character]:
+    if view.story is None:
+        raise HTTPException(status_code=404, detail="No world yet. Create one in Chat first.")
+    with _story_errors():
+        return view.story, view.story.image_target(object_id)
 
 
 def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
@@ -227,11 +231,11 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
     def thread_lock(thread_id: str) -> asyncio.Lock:
         return app.state.thread_locks.setdefault(thread_id, asyncio.Lock())
 
-    async def require_state(st: Storyteller, user_id: str, thread_id: str) -> dict:
-        state = await st.get_state(user_id, thread_id)
-        if state is None:
+    async def require_session(st: Storyteller, user_id: str, thread_id: str) -> SessionView:
+        view = await st.get_session_view(user_id, thread_id)
+        if view is None:
             raise HTTPException(status_code=404, detail=f"Thread '{thread_id}' not found")
-        return state
+        return view
 
     @asynccontextmanager
     async def thread_write(thread_id: str) -> AsyncIterator[None]:
@@ -240,17 +244,12 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="A turn is already in progress")
         async with lock:
             try:
-                yield
+                with _story_errors():
+                    yield
             except ThreadNotFound:
                 app.state.thread_locks.pop(thread_id, None)
                 raise HTTPException(
                     status_code=404, detail=f"Thread '{thread_id}' not found"
-                ) from None
-            except WorldNotFound as exc:
-                raise HTTPException(status_code=404, detail=str(exc)) from None
-            except CharacterNotFound as exc:
-                raise HTTPException(
-                    status_code=404, detail=f"Character '{exc.object_id}' not found"
                 ) from None
             except EditPending as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -278,7 +277,7 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         st: Storyteller, user_id: str, thread_id: str, object_id: str | None = None
     ) -> dict:
         """Return the default prompt that generation would use for the saved description."""
-        _, target = _image_target(await require_state(st, user_id, thread_id), object_id)
+        _, target = _image_target(await require_session(st, user_id, thread_id), object_id)
         try:
             return {"prompt": st.compose_image_prompt(target)}
         except image_generation.ImageGenerationUnavailable as exc:
@@ -318,7 +317,7 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
     async def read_image(
         st: Storyteller, user_id: str, thread_id: str, object_id: str | None = None
     ) -> FileResponse:
-        story, target = _image_target(await require_state(st, user_id, thread_id), object_id)
+        story, target = _image_target(await require_session(st, user_id, thread_id), object_id)
         filename = target.image
         if filename is not None and st.saves_dir is not None:
             asset = await asyncio.to_thread(
@@ -361,7 +360,8 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         st: StorytellerDep,
         x_user_id: UserIdHeader = "1",
     ) -> dict:
-        return await require_state(st, x_user_id, thread_id)
+        view = await require_session(st, x_user_id, thread_id)
+        return view.model_dump(mode="json")
 
     @app.post("/threads/{thread_id}/turns")
     async def send_turn(
@@ -370,7 +370,7 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
         st: StorytellerDep,
         x_user_id: UserIdHeader = "1",
     ) -> StreamingResponse:
-        await require_state(st, x_user_id, thread_id)
+        await require_session(st, x_user_id, thread_id)
         lock = thread_lock(thread_id)
         if lock.locked():
             raise HTTPException(status_code=409, detail="A turn is already in progress")
@@ -595,7 +595,8 @@ def create_app(storyteller: Optional[Storyteller] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Save '{story_id}' not found")
         thread_id = str(uuid.uuid4())
         await st.load(persistence.load_story(path), x_user_id, thread_id)
-        return {"thread_id": thread_id, "state": await require_state(st, x_user_id, thread_id)}
+        view = await require_session(st, x_user_id, thread_id)
+        return {"thread_id": thread_id, "state": view.model_dump(mode="json")}
 
     return app
 
